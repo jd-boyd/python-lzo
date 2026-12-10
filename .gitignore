@@ -1,12 +1,14 @@
 *.pyc
-*~
 *.egg-info/
 build/
 *.so
 dist
 MANIFEST
-.tox
-.\#*
 venv/
+.venv/
+
+# emacs
+.\#*
 *\#
+*~
 
