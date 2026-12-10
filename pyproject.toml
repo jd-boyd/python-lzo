@@ -41,3 +41,6 @@ test-requires = "pytest"
 test-command = "pytest {package}/tests"
 test-skip = "*-win_arm64"
 skip = "*t-win*"  # Skip free-threaded Python builds on Windows
+# Compile the bundled LZO sources into the extension rather than linking a
+# system liblzo2, so the wheels have no external liblzo2 dependency.
+environment = { PYTHON_LZO_SYSTEM_LZO = "0" }

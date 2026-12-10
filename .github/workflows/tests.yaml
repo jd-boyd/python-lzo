@@ -15,6 +15,7 @@ jobs:
           - 3.11
           - 3.12
           - 3.13
+          - 3.14
           - pypy-3.8
         os:
           - ubuntu-latest
@@ -34,15 +35,15 @@ jobs:
     runs-on:  ${{ matrix.os }}
     name: ${{ matrix.os }} @ ${{ matrix.python-version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           architecture: x64
       - name: Linux install LZO
         if: runner.os == 'Linux'
-        run: sudo apt install liblzo2-dev
+        run: sudo apt-get update && sudo apt-get install -y liblzo2-dev
       - name: macos install LZO
         if: runner.os == 'macOS'
         run: |

@@ -1,11 +1,14 @@
 name: Build wheels for Linux
 
+# Wheels are only built on v* tags (via release.yml) or manually for testing.
+# Do NOT add a `push: tags:` trigger here: release.yml already calls this
+# workflow on tag pushes, and a second trigger would build everything twice.
 on:
   workflow_dispatch:
   workflow_call:
-  push:
-    tags:
-      - v*
+
+env:
+  CIBW_TEST_COMMAND: "python -c \"import lzo; d=b'test'*42; assert lzo.decompress(lzo.compress(d))==d\""
 
 jobs:
   build-wheels-native:
@@ -19,7 +22,6 @@ jobs:
         uses: pypa/cibuildwheel@v2.23
         env:
           CIBW_ARCHS_LINUX: "x86_64 i686"
-          CIBW_TEST_COMMAND: "python -c \"import lzo; d=b'test'*42; assert lzo.decompress(lzo.compress(d))==d\""
 
       - name: Upload wheels
         uses: actions/upload-artifact@v6
@@ -29,7 +31,26 @@ jobs:
           if-no-files-found: error
 
   build-wheels-aarch64:
-    name: "emulated aarch64"
+    name: "native aarch64"
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Build wheels
+        uses: pypa/cibuildwheel@v2.23
+        env:
+          CIBW_ARCHS_LINUX: aarch64
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v6
+        with:
+          name: wheels-linux-aarch64
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  build-wheels-armv7l:
+    name: "emulated armv7l"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
@@ -43,13 +64,12 @@ jobs:
       - name: Build wheels
         uses: pypa/cibuildwheel@v2.23
         env:
-          CIBW_ARCHS_LINUX: aarch64
-          CIBW_TEST_COMMAND: "python -c \"import lzo; d=b'test'*42; assert lzo.decompress(lzo.compress(d))==d\""
+          CIBW_ARCHS_LINUX: armv7l
 
       - name: Upload wheels
         uses: actions/upload-artifact@v6
         with:
-          name: wheels-linux-aarch64
+          name: wheels-linux-armv7l
           path: wheelhouse/*.whl
           if-no-files-found: error
 
@@ -69,7 +89,6 @@ jobs:
         uses: pypa/cibuildwheel@v2.23
         env:
           CIBW_ARCHS_LINUX: ppc64le
-          CIBW_TEST_COMMAND: "python -c \"import lzo; d=b'test'*42; assert lzo.decompress(lzo.compress(d))==d\""
 
       - name: Upload wheels
         uses: actions/upload-artifact@v6
@@ -94,37 +113,11 @@ jobs:
         uses: pypa/cibuildwheel@v2.23
         env:
           CIBW_ARCHS_LINUX: s390x
-          CIBW_TEST_COMMAND: "python -c \"import lzo; d=b'test'*42; assert lzo.decompress(lzo.compress(d))==d\""
 
       - name: Upload wheels
         uses: actions/upload-artifact@v6
         with:
           name: wheels-linux-s390x
-          path: wheelhouse/*.whl
-          if-no-files-found: error
-
-  build-wheels-armv7l:
-    name: "emulated armv7l"
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v6
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: all
-
-      - name: Build wheels
-        uses: pypa/cibuildwheel@v2.23
-        env:
-          CIBW_ARCHS_LINUX: armv7l
-          CIBW_TEST_COMMAND: "python -c \"import lzo; d=b'test'*42; assert lzo.decompress(lzo.compress(d))==d\""
-
-      - name: Upload wheels
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-linux-armv7l
           path: wheelhouse/*.whl
           if-no-files-found: error
 
@@ -137,7 +130,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.8"
+          python-version: "3.12"
 
       - name: Build sdist
         run: |

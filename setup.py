@@ -64,9 +64,23 @@ def has_system_lzo2():
         shutil.rmtree(tmpdir)
 
 
+def use_system_lzo():
+    """Decide between the installed liblzo2 and the bundled LZO sources.
+
+    Set PYTHON_LZO_SYSTEM_LZO=1 to force linking against an installed liblzo2,
+    or PYTHON_LZO_SYSTEM_LZO=0 to force building the bundled copy. When the
+    variable is unset the choice is auto-detected (Windows always uses the
+    bundled copy, since there is no system LZO to link against).
+    """
+    override = os.environ.get("PYTHON_LZO_SYSTEM_LZO", "").strip().lower()
+    if override:
+        return override in ("1", "true", "yes", "on")
+    return has_system_lzo2()
+
+
 lzo_dir = os.environ.get("LZO_DIR", "lzo-2.10")  # Relative path.
 
-_use_system_lzo = has_system_lzo2()
+_use_system_lzo = use_system_lzo()
 
 src_list = ["lzomodule.c"]
 if not _use_system_lzo:
