@@ -19,6 +19,7 @@ jobs:
           - "3.12"
           - "3.13"
           - "3.14"
+          - "3.15"
         os:
           # macos-13 was retired in Dec 2025; macos-15-intel is the
           # current x86_64 image and macos-latest is arm64.
