@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "python-lzo"
-version = "1.16"
+version = "1.17"
 description = "Python bindings for the LZO data compression library"
 readme = "README.md"
 requires-python = ">=3.8"

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.16). Leave blank to skip GitHub Release.'
+        description: 'Release tag (e.g. v1.17). Leave blank to skip GitHub Release.'
         required: false
         type: string
         default: ""

@@ -1,7 +1,8 @@
-# --- Emulated (QEMU) builds are parked for 1.16 -------------------------
-# They added ~50-60m to every release run for architectures nobody is
-# installing from yet. Uncomment the three jobs below to bring them back;
-# they are limited to cp39/cp315 in CIBW_BUILD.
+# --- Emulated (QEMU) builds are parked -----------------------------------
+# armv7l, ppc64le and s390x add ~50-60m to every release run under emulation,
+# for architectures nobody is installing from yet. Uncomment the three job
+# blocks below to bring them back; they are limited to cp39/cp315 in CIBW_BUILD
+# to keep them cheap.
 name: Build wheels for Linux
 
 # Wheels are only built on v* tags (via release.yml) or manually for testing.

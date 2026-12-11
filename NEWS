@@ -2,6 +2,9 @@
 User visible changes for Python-LZO
 =======================================================================
 
+Changes in 1.17 (unreleased)
+  *
+
 Changes in 1.16 (11 Dec 2026)
   * Require Python 3.8 or newer.
   * Remove the Python 2 compatibility left in the extension module.
