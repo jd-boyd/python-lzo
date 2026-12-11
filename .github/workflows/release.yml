@@ -67,10 +67,11 @@ jobs:
       - uses: actions/download-artifact@v6
         with:
           path: dist
-      - run: |
-          mv dist/*/*.whl dist/ 2>/dev/null || true
-          mv dist/*/*.tar.gz dist/ 2>/dev/null || true
-          find dist -mindepth 1 -type d -delete
+      - name: Flatten artifacts
+        run: |
+          find dist -mindepth 2 -type f -print0 \
+            | while IFS= read -r -d '' f; do mv -f "$f" dist/; done
+          find dist -mindepth 1 -type d -exec rm -rf {} +
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
@@ -106,9 +107,14 @@ jobs:
 
       - name: Flatten artifacts
         run: |
-          mv dist/*/*.whl dist/ 2>/dev/null || true
-          mv dist/*/*.tar.gz dist/ 2>/dev/null || true
-          find dist -mindepth 1 -type d -delete
+          # One mv per file: `mv dist/*/*.whl dist/` refuses to overwrite a file
+          # it just created in the same invocation ("will not overwrite
+          # just-created ..."), which is exactly what happens when two build jobs
+          # produce the same wheel filename -- e.g. the macOS x86_64 and arm64
+          # runners both emitting ...-macosx_10_9_universal2.whl.
+          find dist -mindepth 2 -type f -print0 \
+            | while IFS= read -r -d '' f; do mv -f "$f" dist/; done
+          find dist -mindepth 1 -type d -exec rm -rf {} +
 
       - name: List artifacts
         run: ls -lh dist/

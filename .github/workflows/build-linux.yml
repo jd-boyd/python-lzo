@@ -1,3 +1,7 @@
+# --- Emulated (QEMU) builds are parked for 1.16 -------------------------
+# They added ~50-60m to every release run for architectures nobody is
+# installing from yet. Uncomment the three jobs below to bring them back;
+# they are limited to cp39/cp315 in CIBW_BUILD.
 name: Build wheels for Linux
 
 # Wheels are only built on v* tags (via release.yml) or manually for testing.
@@ -52,78 +56,89 @@ jobs:
           path: wheelhouse/*.whl
           if-no-files-found: error
 
-  build-wheels-armv7l:
-    name: "emulated armv7l"
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v6
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: all
-
-      - name: Build wheels
-        uses: pypa/cibuildwheel@v4.4.0
-        env:
-          CIBW_ARCHS_LINUX: armv7l
-
-      - name: Upload wheels
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-linux-armv7l
-          path: wheelhouse/*.whl
-          if-no-files-found: error
-
-  build-wheels-ppc64le:
-    name: "emulated ppc64le"
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v6
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: all
-
-      - name: Build wheels
-        uses: pypa/cibuildwheel@v4.4.0
-        env:
-          CIBW_ARCHS_LINUX: ppc64le
-
-      - name: Upload wheels
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-linux-ppc64le
-          path: wheelhouse/*.whl
-          if-no-files-found: error
-
-  build-wheels-s390x:
-    name: "emulated s390x"
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v6
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: all
-
-      - name: Build wheels
-        uses: pypa/cibuildwheel@v4.4.0
-        env:
-          CIBW_ARCHS_LINUX: s390x
-
-      - name: Upload wheels
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-linux-s390x
-          path: wheelhouse/*.whl
-          if-no-files-found: error
-
+#   build-wheels-armv7l:
+#     name: "emulated armv7l"
+#     runs-on: ubuntu-latest
+#     # QEMU runs these architectures ~10x slower than native, so only build the
+#     # ends of the supported range (oldest and newest CPython) instead of all of
+#     # 3.9-3.15. Keep these two in step with the native jobs' range.
+#     env:
+#       CIBW_BUILD: "cp39-* cp315-*"
+#     steps:
+#       - name: Checkout repo
+#         uses: actions/checkout@v6
+#
+#       - name: Set up QEMU
+#         uses: docker/setup-qemu-action@v3
+#         with:
+#           platforms: all
+#
+#       - name: Build wheels
+#         uses: pypa/cibuildwheel@v4.4.0
+#         env:
+#           CIBW_ARCHS_LINUX: armv7l
+#
+#       - name: Upload wheels
+#         uses: actions/upload-artifact@v6
+#         with:
+#           name: wheels-linux-armv7l
+#           path: wheelhouse/*.whl
+#           if-no-files-found: error
+#
+#   build-wheels-ppc64le:
+#     name: "emulated ppc64le"
+#     runs-on: ubuntu-latest
+#     # Oldest and newest CPython only; see the armv7l job above.
+#     env:
+#       CIBW_BUILD: "cp39-* cp315-*"
+#     steps:
+#       - name: Checkout repo
+#         uses: actions/checkout@v6
+#
+#       - name: Set up QEMU
+#         uses: docker/setup-qemu-action@v3
+#         with:
+#           platforms: all
+#
+#       - name: Build wheels
+#         uses: pypa/cibuildwheel@v4.4.0
+#         env:
+#           CIBW_ARCHS_LINUX: ppc64le
+#
+#       - name: Upload wheels
+#         uses: actions/upload-artifact@v6
+#         with:
+#           name: wheels-linux-ppc64le
+#           path: wheelhouse/*.whl
+#           if-no-files-found: error
+#
+#   build-wheels-s390x:
+#     name: "emulated s390x"
+#     runs-on: ubuntu-latest
+#     # Oldest and newest CPython only; see the armv7l job above.
+#     env:
+#       CIBW_BUILD: "cp39-* cp315-*"
+#     steps:
+#       - name: Checkout repo
+#         uses: actions/checkout@v6
+#
+#       - name: Set up QEMU
+#         uses: docker/setup-qemu-action@v3
+#         with:
+#           platforms: all
+#
+#       - name: Build wheels
+#         uses: pypa/cibuildwheel@v4.4.0
+#         env:
+#           CIBW_ARCHS_LINUX: s390x
+#
+#       - name: Upload wheels
+#         uses: actions/upload-artifact@v6
+#         with:
+#           name: wheels-linux-s390x
+#           path: wheelhouse/*.whl
+#           if-no-files-found: error
+#
   sdist:
     runs-on: ubuntu-latest
     steps:

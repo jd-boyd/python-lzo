@@ -21,9 +21,13 @@ jobs:
           - "3.14"
           - "3.15"
         os:
-          # macos-13 was retired in Dec 2025; macos-15-intel is the
-          # current x86_64 image and macos-latest is arm64.
-          - macos-15-intel
+          # macos-latest is arm64, but its interpreters are universal2, so
+          # distutils cross-compiles both slices and the wheel comes out tagged
+          # macosx_*_universal2 -- Intel Macs are covered by that one wheel.
+          # Building on the x86_64 image as well produced the same wheel
+          # filenames for cp311+ (which broke artifact flattening) and a worse,
+          # x86_64-only macosx_15_0_x86_64 wheel for cp310, so it is parked.
+          # - macos-15-intel
           - macos-latest
     name: "${{ matrix.os }} py${{ matrix.python-version }}"
     env:
