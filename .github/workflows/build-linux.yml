@@ -12,7 +12,7 @@ env:
 
 jobs:
   build-wheels-native:
-    name: "native x86_64 i686"
+    name: "native x86_64"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
@@ -21,7 +21,10 @@ jobs:
       - name: Build wheels
         uses: pypa/cibuildwheel@v2.23
         env:
-          CIBW_ARCHS_LINUX: "x86_64 i686"
+          # No i686: 32-bit x86 Linux wheels are no longer worth producing, and
+          # the manylinux2014_i686 container is the only thing that ever failed
+          # here (DNS failures inside 32-bit containers on ubuntu-26.04 hosts).
+          CIBW_ARCHS_LINUX: "x86_64"
 
       - name: Upload wheels
         uses: actions/upload-artifact@v6
