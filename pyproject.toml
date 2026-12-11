@@ -27,6 +27,13 @@ classifiers = [
     "Topic :: System :: Archiving :: Compression",
 ]
 
+[tool.setuptools]
+# Declare nothing. Without this, setuptools scavenges the flat layout
+# with implicit auto-discovery, and for some wheels it picks up
+# tarxfz.py (a stray helper from 2022).
+packages = []
+py-modules = []
+
 [project.optional-dependencies]
 test = ["pytest"]
 
