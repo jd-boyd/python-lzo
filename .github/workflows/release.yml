@@ -75,6 +75,11 @@ jobs:
         with:
           repository-url: https://test.pypi.org/legacy/
 
+  # The artifacts collected here are the entire release payload: every wheel
+  # plus the sdist, attached to the GitHub Release for inspection and manual
+  # download. Publishing to production PyPI is deliberately not automated yet --
+  # it stays a manual `twine upload`, done once the wheel set has been checked.
+  # TestPyPI publishing above is opt-in per dispatch.
   publish-github-release:
     name: Publish GitHub Release
     needs: [validate-tag, build-linux, build-macos, build-windows]
