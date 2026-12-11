@@ -40,7 +40,11 @@ build-verbosity = 3
 test-requires = "pytest"
 test-command = "pytest {package}/tests"
 test-skip = "*-win_arm64"
-skip = "*t-win*"  # Skip free-threaded Python builds on Windows
+skip = [
+    "*t-win*",   # free-threaded Python builds on Windows
+    "pp38-*",    # PyPy 3.8 is end-of-life upstream
+    "pp39-*",    # PyPy 3.9 is end-of-life upstream
+]
 # Compile the bundled LZO sources into the extension rather than linking a
 # system liblzo2, so the wheels have no external liblzo2 dependency.
 environment = { PYTHON_LZO_SYSTEM_LZO = "0" }
