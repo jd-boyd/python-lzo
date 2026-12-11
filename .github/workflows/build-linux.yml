@@ -19,7 +19,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.23
+        uses: pypa/cibuildwheel@v4.4.0
         env:
           # No i686: 32-bit x86 Linux wheels are no longer worth producing, and
           # the manylinux2014_i686 container is the only thing that ever failed
@@ -41,7 +41,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.23
+        uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_ARCHS_LINUX: aarch64
 
@@ -65,7 +65,7 @@ jobs:
           platforms: all
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.23
+        uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_ARCHS_LINUX: armv7l
 
@@ -89,7 +89,7 @@ jobs:
           platforms: all
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.23
+        uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_ARCHS_LINUX: ppc64le
 
@@ -113,7 +113,7 @@ jobs:
           platforms: all
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.23
+        uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_ARCHS_LINUX: s390x
 

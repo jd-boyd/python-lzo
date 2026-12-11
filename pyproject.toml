@@ -41,12 +41,13 @@ test-requires = "pytest"
 test-command = "pytest {package}/tests"
 test-skip = "*-win_arm64"
 skip = [
-    "*t-win*",   # free-threaded Python builds on Windows
-    "pp38-*",    # PyPy 3.8 is end-of-life upstream
-    "pp39-*",    # PyPy 3.9 is end-of-life upstream
+    "cp3*t-*",   # free-threaded builds: lzomodule.c does not declare
+                  # Py_MOD_GIL_NOT_USED, so skip rather than imply support
     "*-manylinux_i686",   # 32-bit x86 Linux is no longer supported
     "*-musllinux_i686",
 ]
+# PyPy wheels are opt-in from cibuildwheel 3 onwards.
+enable = ["pypy"]
 # Compile the bundled LZO sources into the extension rather than linking a
 # system liblzo2, so the wheels have no external liblzo2 dependency.
 environment = { PYTHON_LZO_SYSTEM_LZO = "0" }
