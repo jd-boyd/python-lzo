@@ -4,6 +4,22 @@ on:
     push:
 
 jobs:
+  # Cheap guard, run once rather than in the matrix below: the abi3 floor is
+  # written in three separate files and drifting apart is silent (the wheel
+  # just stops installing where requires-python still promises support).
+  abi-floor:
+    name: abi3 floor consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          # The floor itself, so the checker is also proven to be 3.8-clean.
+          python-version: 3.8
+      - name: Check requires-python, Py_LIMITED_API and the wheel tag agree
+        run: python tools/check_abi_floor.py
+
   checks:
     strategy:
       fail-fast: false

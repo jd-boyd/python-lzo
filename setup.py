@@ -105,7 +105,8 @@ setup(
         )
     ],
     # Required as well: py_limited_api on the Extension alone still produces a
-    # cp3XX-cp3XX wheel.  The cp38 here must match Py_LIMITED_API in the source
-    # and the requires-python floor in pyproject.toml.
+    # cp3XX-cp3XX wheel.  This cp38, Py_LIMITED_API in lzomodule.c and
+    # requires-python in pyproject.toml must all name the same version;
+    # tools/check_abi_floor.py verifies that in CI.
     options={"bdist_wheel": {"py_limited_api": "cp38"}},
 )
