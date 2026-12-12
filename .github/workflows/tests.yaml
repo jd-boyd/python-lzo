@@ -91,7 +91,7 @@ jobs:
           find ./lzo-2.10/ -name "*lzo2*"
       - name: Add msbuild to PATH
         if: runner.os == 'Windows'
-        uses: microsoft/setup-msbuild@v1.1
+        uses: microsoft/setup-msbuild@v3
         with:
           msbuild-architecture: x64
       - run: pip install -e ./
