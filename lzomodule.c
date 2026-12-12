@@ -82,7 +82,9 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
     lzo_voidp wrkmem = NULL;
     const lzo_bytep in;
     lzo_bytep out;
+    lzo_bytep out_buf;
     lzo_bytep outc;
+    size_t hdr_len;
     lzo_uint in_len;
     lzo_uint out_len;
     lzo_uint new_len;
@@ -192,9 +194,15 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
     in_len = len;
     out_len = in_len + in_len / 16 + 64 + 3;
 
-    /* alloc buffers */
-    result_str = PyBytes_FromStringAndSize(NULL, 5 + out_len);
-    if (result_str == NULL)
+    /* alloc buffers
+     * The compressed data is produced in a plain PyMem buffer: bytes objects
+     * are immutable, so we must not write into one, and _PyBytes_Resize is
+     * private API as well.  The result string is created once, at its final
+     * size, after compression.
+     */
+    hdr_len = header ? 5 : 0;
+    out_buf = (lzo_bytep) PyMem_Malloc(hdr_len + (size_t) out_len);
+    if (out_buf == NULL)
         return PyErr_NoMemory();
     if (level == 1)
         wrkmem = (lzo_voidp) PyMem_Malloc(MEM_COMPRESS_1);
@@ -202,12 +210,12 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
         wrkmem = (lzo_voidp) PyMem_Malloc(MEM_COMPRESS_999);
     if (wrkmem == NULL)
     {
-        Py_DECREF(result_str);
+        PyMem_Free(out_buf);
         return PyErr_NoMemory();
     }
 
     /* compress */
-    out = (lzo_bytep) PyBytes_AsString(result_str);
+    out = out_buf;
 
     Py_BEGIN_ALLOW_THREADS
     outc = header ? out+5 : out; // leave space for header if needed
@@ -230,7 +238,7 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
     if (err != LZO_E_OK || new_len > out_len)
     {
         /* this should NEVER happen */
-        Py_DECREF(result_str);
+        PyMem_Free(out_buf);
         PyErr_Format(LzoError, "Error %i while compressing data", err);
         return NULL;
     }
@@ -244,8 +252,9 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
     }
 
     /* return */
-    if (new_len != out_len)
-        _PyBytes_Resize(&result_str, header ? new_len + 5 : new_len);
+    result_str = PyBytes_FromStringAndSize((const char *) out_buf,
+                                           (Py_ssize_t) (hdr_len + new_len));
+    PyMem_Free(out_buf);
 
     return result_str;
 }
@@ -269,7 +278,7 @@ decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
 {
     PyObject *result_str;
     const lzo_bytep in;
-    lzo_bytep out;
+    lzo_bytep out_buf;
     lzo_uint in_len;
     lzo_uint out_len;
     lzo_uint new_len;
@@ -340,29 +349,28 @@ decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
     }
 
     /* alloc buffers */
-    result_str = PyBytes_FromStringAndSize(NULL, out_len);
-    if (result_str == NULL)
+    out_buf = (lzo_bytep) PyMem_Malloc(out_len > 0 ? (size_t) out_len : 1);
+    if (out_buf == NULL)
         return PyErr_NoMemory();
 
     /* decompress */
-    out = (lzo_bytep) PyBytes_AsString(result_str);
-
     Py_BEGIN_ALLOW_THREADS
     new_len = out_len;
-    err = (*decompress_ptr)(in, in_len, out, &new_len, NULL);
+    err = (*decompress_ptr)(in, in_len, out_buf, &new_len, NULL);
     Py_END_ALLOW_THREADS
 
     if (err != LZO_E_OK || (header && new_len != out_len) )
     {
-        Py_DECREF(result_str);
+        PyMem_Free(out_buf);
         PyErr_Format(LzoError, "Compressed data violation %i", err);
         return NULL;
     }
 
-    if (!header && new_len != out_len)
-        _PyBytes_Resize(&result_str, new_len);
+    /* success: build the result at its final size and drop the scratch buffer */
+    result_str = PyBytes_FromStringAndSize((const char *) out_buf,
+                                           (Py_ssize_t) new_len);
+    PyMem_Free(out_buf);
 
-    /* success */
     return result_str;
 
 header_error:
@@ -387,7 +395,8 @@ static PyObject *
 optimize(PyObject *dummy, PyObject *args)
 {
     PyObject *result_str;
-    lzo_bytep in;
+    const lzo_bytep in;
+    lzo_bytep in_buf;
     lzo_bytep out;
     lzo_uint in_len;
     lzo_uint out_len;
@@ -415,34 +424,42 @@ optimize(PyObject *dummy, PyObject *args)
         in_len = len;
     }
 
-    /* alloc buffers */
-    result_str = PyBytes_FromStringAndSize(in, len);
-    if (result_str == NULL)
+    /* alloc buffers
+     * lzo1x_optimize() back-patches match codes while it walks the stream, so
+     * it needs a writable buffer: work on a private copy of the input, since
+     * bytes objects are immutable and must never be written to.  The result
+     * is copied into a bytes object once its final size is known.
+     */
+    in_buf = (lzo_bytep) PyMem_Malloc(len > 0 ? (size_t) len : 1);
+    if (in_buf == NULL)
         return PyErr_NoMemory();
-    out = (lzo_bytep) PyMem_Malloc(out_len > 0 ? out_len : 1);
+    if (len > 0)
+        memcpy(in_buf, in, (size_t) len);
+    out = (lzo_bytep) PyMem_Malloc(out_len > 0 ? (size_t) out_len : 1);
     if (out == NULL)
     {
-        Py_DECREF(result_str);
+        PyMem_Free(in_buf);
         return PyErr_NoMemory();
     }
 
     /* optimize */
-    in = (lzo_bytep) PyBytes_AsString(result_str);
-
     Py_BEGIN_ALLOW_THREADS
     new_len = out_len;
-    err = lzo1x_optimize( header ? in+5 : in, in_len, out, &new_len, NULL);
+    err = lzo1x_optimize( header ? in_buf+5 : in_buf, in_len, out, &new_len, NULL);
     Py_END_ALLOW_THREADS
 
     PyMem_Free(out);
     if (err != LZO_E_OK || (header && new_len != out_len))
     {
-        Py_DECREF(result_str);
+        PyMem_Free(in_buf);
         PyErr_Format(LzoError, "Compressed data violation %i", err);
         return NULL;
     }
 
     /* success */
+    result_str = PyBytes_FromStringAndSize((const char *) in_buf, len);
+    PyMem_Free(in_buf);
+
     return result_str;
 
 header_error:
