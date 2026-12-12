@@ -9,7 +9,9 @@ jobs:
   # just stops installing where requires-python still promises support).
   abi-floor:
     name: abi3 floor consistency
-    runs-on: ubuntu-latest
+    # ubuntu-latest is 26.04 now and actions/setup-python has no prebuilt
+    # CPython 3.8 for it, so pin 22.04 (same reason as the matrix below).
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
       - name: Set up Python
