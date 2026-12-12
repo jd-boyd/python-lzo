@@ -35,6 +35,13 @@
 
 #define PY_SSIZE_T_CLEAN
 
+/* Build against the Limited API so one wheel serves every Python >= 3.8
+ * (requires-python in pyproject.toml).  Keep this value in sync with the
+ * bdist_wheel py_limited_api tag in setup.py; raising the floor only helps if
+ * the tag is raised too, since the tag is what installers match on.
+ */
+#define Py_LIMITED_API 0x03080000
+
 #include <Python.h>
 #include <string.h>
 #include <lzo/lzo1.h>

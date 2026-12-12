@@ -4,6 +4,10 @@ User visible changes for Python-LZO
 
 Changes in 1.17 (unreleased)
   * Fix long standing bug there PyBytes were mutated.
+  * Build the extension against the Limited API (PEP 384), so a single
+    cp38-abi3 wheel per platform replaces the per-version wheels for Python
+    3.8 and newer.  This only changes packaging: the module API is unchanged.
+  *
 
 Changes in 1.16 (11 Dec 2026)
   * Require Python 3.8 or newer.

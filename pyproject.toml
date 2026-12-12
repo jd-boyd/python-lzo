@@ -49,7 +49,9 @@ test-command = "pytest {package}/tests"
 test-skip = "*-win_arm64"
 skip = [
     "cp3*t-*",   # free-threaded builds: lzomodule.c does not declare
-                  # Py_MOD_GIL_NOT_USED, so skip rather than imply support
+                  # Py_MOD_GIL_NOT_USED, so skip rather than imply support.
+                  # (abi3 wheels are not offered to free-threaded interpreters
+                  # either, so no extra skip is needed for the abi3 wheel.)
     "*-manylinux_i686",   # 32-bit x86 Linux is no longer supported
     "*-musllinux_i686",
 ]

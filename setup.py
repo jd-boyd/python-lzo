@@ -99,6 +99,13 @@ setup(
             library_dirs=[os.path.join(lzo_dir, "lib")],
             define_macros=[("MODULE_VERSION", '"%s"' % _package_version)],
             #extra_link_args=["-flat_namespace"] if sys.platform == "darwin" else [],
+            # The source defines Py_LIMITED_API (see lzomodule.c); this only
+            # makes setuptools name the built extension lzo.abi3.so.
+            py_limited_api=True,
         )
     ],
+    # Required as well: py_limited_api on the Extension alone still produces a
+    # cp3XX-cp3XX wheel.  The cp38 here must match Py_LIMITED_API in the source
+    # and the requires-python floor in pyproject.toml.
+    options={"bdist_wheel": {"py_limited_api": "cp38"}},
 )
