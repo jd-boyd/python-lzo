@@ -490,3 +490,95 @@ def test_decompress_header_length_is_bounded():
             lzo.decompress(payload, True, algorithm="LZO1X")
         with pytest.raises(lzo.error):
             lzo.optimize(payload, True)
+
+
+# ***********************************************************************
+#  buffer protocol input (https://github.com/jd-boyd/python-lzo/issues/41)
+# ***********************************************************************
+
+def _array_b(s):
+    import array
+    return array.array("B", s)
+
+
+@pytest.mark.parametrize("make", [
+    bytearray,
+    memoryview,
+    lambda s: memoryview(bytearray(s)),
+    # a contiguous slice with a non-zero offset into the exporter
+    lambda s: memoryview(b"xx" + s + b"yy")[2:-2],
+    _array_b,
+])
+def test_buffer_input_roundtrip(make):
+    src = b"hello world\n" * 100
+    obj = make(src)
+
+    compressed = lzo.compress(obj)
+    assert compressed == lzo.compress(src)
+    assert lzo.decompress(compressed) == src
+    assert lzo.decompress(memoryview(compressed)) == src
+    assert lzo.optimize(memoryview(compressed)) == lzo.optimize(compressed)
+    assert lzo.adler32(obj) == lzo.adler32(src)
+    assert lzo.crc32(obj) == lzo.crc32(src)
+
+    lzop = lzo.lzop_compress(obj)
+    assert lzo.lzop_decompress(memoryview(lzop)) == src
+    assert lzo.decompress(memoryview(lzop)) == src
+
+
+def test_buffer_input_headerless():
+    src = b"abc" * 500
+    raw = lzo.compress(src, 1, False)
+    assert lzo.decompress(memoryview(raw), False, len(src)) == src
+    assert lzo.optimize(memoryview(raw), False, len(src)) == \
+        lzo.optimize(raw, False, len(src))
+
+
+def test_buffer_input_does_not_lock_exporter():
+    src = bytearray(b"abc" * 100)
+    lzo.compress(memoryview(src))
+    lzo.decompress(lzo.compress(src))
+    # a leaked buffer export would make bytearray refuse to resize
+    src.extend(b"more")
+
+
+def test_buffer_input_str_still_supported():
+    assert lzo.decompress(lzo.compress("hello")) == b"hello"
+
+
+def test_buffer_input_errors():
+    with pytest.raises(TypeError):
+        lzo.compress(123)
+
+    noncontiguous = memoryview(b"abcdefgh")[::2]
+    with pytest.raises((BufferError, TypeError)):
+        lzo.compress(noncontiguous)
+    with pytest.raises((BufferError, TypeError)):
+        lzo.decompress(noncontiguous)
+
+    released = memoryview(b"abc")
+    released.release()
+    with pytest.raises((ValueError, TypeError)):
+        lzo.compress(released)
+
+
+def test_buffer_input_shared_memory():
+    try:
+        from multiprocessing import shared_memory
+    except ImportError:
+        pytest.skip("multiprocessing.shared_memory not available")
+
+    src = b"shared memory input" * 100
+    try:
+        shm = shared_memory.SharedMemory(create=True, size=len(src))
+    except OSError as exc:
+        pytest.skip("cannot create shared memory: %s" % exc)
+    try:
+        shm.buf[:len(src)] = src
+        mv = memoryview(shm.buf)[:len(src)]
+        compressed = lzo.compress(mv)
+        assert lzo.decompress(memoryview(compressed)) == src
+        mv.release()
+    finally:
+        shm.close()
+        shm.unlink()

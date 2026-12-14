@@ -21,6 +21,10 @@ Changes in 1.17 (unreleased)
     checksums.  decompress() also recognizes the lzop magic when header is
     enabled, so lzo.decompress() reads both formats; the existing 5-byte
     header format written by compress() is unchanged.
+  * Functions that take data now accept any object supporting the buffer
+    protocol (memoryview, bytearray, array, mmap, ...) in addition to bytes
+    and str, and read the buffer in place instead of rejecting it or copying
+    it to a temporary bytes object (#41).
   *
 
 Changes in 1.16 (11 Dec 2026)

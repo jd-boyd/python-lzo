@@ -125,6 +125,124 @@ static PyObject *LzoError;
 typedef int (*lzo_compress_fn)(const lzo_bytep, lzo_uint, lzo_bytep, lzo_uintp, lzo_voidp);
 typedef int (*lzo_decompress_fn)(const lzo_bytep, lzo_uint, lzo_bytep, lzo_uintp, lzo_voidp /* NOT USED */);
 
+/*
+ * Input buffers (issue #41).
+ *
+ * Every entry point accepts str (encoded as UTF-8, as the old "s#" format
+ * did), bytes, and any other object supporting the buffer protocol
+ * (bytearray, memoryview, mmap, array, ...).  The bytes are used in place
+ * rather than copied into a temporary bytes object.
+ *
+ * The Py_buffer API only joined the Limited API in Python 3.11, but this
+ * extension is built against 3.8 and must keep working on 3.8-3.10.  There
+ * PyObject_AsReadBuffer (deprecated, but still exported for the stable ABI)
+ * gives us the pointer; a memoryview pins the exporter's memory while we
+ * release the GIL so a bytearray cannot be resized underneath us.  On
+ * non-Limited-API builds (PyPy) the regular Py_buffer API is used.
+ */
+#if !defined(Py_LIMITED_API) || Py_LIMITED_API+0 >= 0x030b0000
+#  define LZO_HAVE_BUFFER_API 1
+#else
+#  define LZO_HAVE_BUFFER_API 0
+#  if PY_VERSION_HEX >= 0x030d0000
+/* Removed from the headers in 3.13, but still part of the stable ABI. */
+PyAPI_FUNC(int) PyObject_AsReadBuffer(PyObject *obj,
+                                      const void **buffer,
+                                      Py_ssize_t *buffer_len);
+#  endif
+#endif
+
+typedef struct {
+    const char *buf;
+    Py_ssize_t len;
+    PyObject *utf8;   /* encoded copy for str input, or NULL */
+#if LZO_HAVE_BUFFER_API
+    Py_buffer view;
+    int have_view;
+#else
+    PyObject *pin;
+#endif
+} lzo_input_buffer;
+
+static int
+lzo_input_get(PyObject *obj, lzo_input_buffer *in)
+{
+    in->buf = NULL;
+    in->len = 0;
+    in->utf8 = NULL;
+    if (PyUnicode_Check(obj)) {
+        char *buf;
+        in->utf8 = PyUnicode_AsUTF8String(obj);
+        if (in->utf8 == NULL)
+            return -1;
+        /* PyUnicode_AsUTF8AndSize is not in the 3.8 Limited API */
+        if (PyBytes_AsStringAndSize(in->utf8, &buf, &in->len) < 0) {
+            Py_CLEAR(in->utf8);
+            return -1;
+        }
+        in->buf = buf;
+        return 0;
+    }
+#if LZO_HAVE_BUFFER_API
+    in->have_view = 0;
+    if (PyObject_GetBuffer(obj, &in->view, PyBUF_SIMPLE) < 0)
+        return -1;
+    if (!PyBuffer_IsContiguous(&in->view, 'C')) {
+        PyBuffer_Release(&in->view);
+        PyErr_SetString(PyExc_BufferError, "buffer is not C-contiguous");
+        return -1;
+    }
+    in->have_view = 1;
+    in->buf = in->view.buf;
+    in->len = in->view.len;
+    return 0;
+#else
+    in->pin = NULL;
+    if (PyBytes_Check(obj)) {
+        char *buf;
+        Py_ssize_t len;
+        if (PyBytes_AsStringAndSize(obj, &buf, &len) < 0)
+            return -1;
+        in->buf = buf;
+        in->len = len;
+        return 0;
+    }
+    if (!PyMemoryView_Check(obj)) {
+        /* Exporting a memoryview keeps bytearray et al. from being resized
+         * while the GIL is released. */
+        in->pin = PyMemoryView_FromObject(obj);
+        if (in->pin == NULL)
+            return -1;
+        obj = in->pin;
+    }
+    {
+        const void *buf;
+        Py_ssize_t len;
+        if (PyObject_AsReadBuffer(obj, &buf, &len) < 0) {
+            Py_CLEAR(in->pin);
+            return -1;
+        }
+        in->buf = (const char *) buf;
+        in->len = len;
+    }
+    return 0;
+#endif
+}
+
+static void
+lzo_input_release(lzo_input_buffer *in)
+{
+#if LZO_HAVE_BUFFER_API
+    if (in->have_view) {
+        PyBuffer_Release(&in->view);
+        in->have_view = 0;
+    }
+#else
+    Py_CLEAR(in->pin);
+#endif
+    Py_CLEAR(in->utf8);
+}
+
 static PyObject *lzop_decompress_bytes(const unsigned char *in, size_t in_len);
 
 /***********************************************************************
@@ -134,6 +252,7 @@ static PyObject *lzop_decompress_bytes(const unsigned char *in, size_t in_len);
 static /* const */ char compress__doc__[] =
 "compress(string[,level[,header[,algorithm]]]) -- Compress string, returning a string "
 "containing compressed data.\n"
+"string - Any bytes-like object (bytes, bytearray, memoryview, ...) or str.\n"
 "level  - Set compression level of either 1 (default) or 9.\n"
 "header - Include metadata header for decompression in the output "
 "(default: True).\n"
@@ -145,6 +264,8 @@ static PyObject *
 compress(PyObject *dummy, PyObject *args, PyObject *kwds)
 {
     PyObject *result_str;
+    PyObject *input_obj;
+    lzo_input_buffer input;
     lzo_voidp wrkmem = NULL;
     const lzo_bytep in;
     lzo_bytep out;
@@ -169,12 +290,19 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
 
     /* init */
     UNUSED(dummy);
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "s#|ii$s", argnames, &in, &len, &level, &header, &algorithm))
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|ii$s", argnames, &input_obj, &level, &header, &algorithm))
         return NULL;
-    if (len < 0)
+    if (lzo_input_get(input_obj, &input) < 0)
         return NULL;
+    in = (const lzo_bytep) input.buf;
+    len = input.len;
+    if (len < 0) {
+        lzo_input_release(&input);
+        return NULL;
+    }
 
     if (len > LZO_UINT_MAX) {
+      lzo_input_release(&input);
       PyErr_SetString(LzoError, "Input size is larger than LZO_UINT_MAX");
       return NULL;
     }
@@ -187,6 +315,7 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
                 ((strcmp(algorithm, "LZO2A") == 0) ? (size_t) len / 8 + 256
                                                    : (size_t) len / 16 + 64 + 3);
     if (out_bound > LZO_UINT_MAX) {
+      lzo_input_release(&input);
       PyErr_SetString(LzoError, "Output size is larger than LZO_UINT_MAX");
       return NULL;
     }
@@ -276,8 +405,10 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
      */
     hdr_len = header ? 5 : 0;
     out_buf = (lzo_bytep) PyMem_Malloc(hdr_len + (size_t) out_len);
-    if (out_buf == NULL)
+    if (out_buf == NULL) {
+        lzo_input_release(&input);
         return PyErr_NoMemory();
+    }
     if (level == 1)
         wrkmem = (lzo_voidp) PyMem_Malloc(MEM_COMPRESS_1);
     else
@@ -285,6 +416,7 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
     if (wrkmem == NULL)
     {
         PyMem_Free(out_buf);
+        lzo_input_release(&input);
         return PyErr_NoMemory();
     }
 
@@ -307,6 +439,7 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
         err = (*compress_999_ptr)(in, in_len, outc, &new_len, wrkmem);
     }
     Py_END_ALLOW_THREADS
+    lzo_input_release(&input);
 
     PyMem_Free(wrkmem);
     if (err != LZO_E_OK || new_len > out_len)
@@ -597,6 +730,7 @@ lzo1a_decompress_checked(const lzo_bytep in, lzo_uint in_len,
 
 static /* const */ char decompress__doc__[] =
 "decompress(string[,header[,buflen[,algorithm]]]) -- Decompress the data in string, returning a string containing the decompressed data.\n"
+"string - Any bytes-like object (bytes, bytearray, memoryview, ...) or str.\n"
 "header - Metadata header is included in input (default: True).  LZOP container\n"
 "files are also accepted when header is True.\n"
 "buflen - If header is False, a buffer length in bytes must be given that "
@@ -609,6 +743,8 @@ static PyObject *
 decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
 {
     PyObject *result_str;
+    PyObject *input_obj;
+    lzo_input_buffer input;
     const lzo_bytep in;
     lzo_bytep out_buf;
     lzo_uint in_len;
@@ -625,13 +761,21 @@ decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
 
     /* init */
     UNUSED(dummy);
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "s#|ii$s", argnames, &in, &len, &header, &buflen, &algorithm))
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|ii$s", argnames, &input_obj, &header, &buflen, &algorithm))
         return NULL;
+    if (lzo_input_get(input_obj, &input) < 0)
+        return NULL;
+    in = (const lzo_bytep) input.buf;
+    len = input.len;
     /* Accept lzop container files transparently when the python-lzo header
      * is expected; no valid python-lzo stream can start with the lzop magic. */
     if (header && len >= LZOP_MAGIC_SIZE &&
-        memcmp(in, lzop_magic, LZOP_MAGIC_SIZE) == 0)
-        return lzop_decompress_bytes((const unsigned char *) in, (size_t) len);
+        memcmp(in, lzop_magic, LZOP_MAGIC_SIZE) == 0) {
+        PyObject *result = lzop_decompress_bytes((const unsigned char *) in,
+                                                 (size_t) len);
+        lzo_input_release(&input);
+        return result;
+    }
     if (header) {
         if (len < 5 + 3 || in[0] < 0xf0 || in[0] > 0xf1)
             goto header_error;
@@ -647,7 +791,10 @@ decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
             goto header_error;
     }
     else {
-        if (buflen < 0) return PyErr_Format(LzoError, "Argument buflen required for headerless decompression");
+        if (buflen < 0) {
+            lzo_input_release(&input);
+            return PyErr_Format(LzoError, "Argument buflen required for headerless decompression");
+        }
         out_len = buflen;
         in_len = len;
     }
@@ -693,14 +840,17 @@ decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
 
     /* alloc buffers */
     out_buf = (lzo_bytep) PyMem_Malloc(out_len > 0 ? (size_t) out_len : 1);
-    if (out_buf == NULL)
+    if (out_buf == NULL) {
+        lzo_input_release(&input);
         return PyErr_NoMemory();
+    }
 
     /* decompress */
     Py_BEGIN_ALLOW_THREADS
     new_len = out_len;
     err = (*decompress_ptr)(in, in_len, out_buf, &new_len, NULL);
     Py_END_ALLOW_THREADS
+    lzo_input_release(&input);
 
     if (err != LZO_E_OK || (header && new_len != out_len) )
     {
@@ -717,6 +867,7 @@ decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
     return result_str;
 
 header_error:
+    lzo_input_release(&input);
     PyErr_SetString(LzoError, "Header error - invalid compressed data");
     return NULL;
 }
@@ -729,6 +880,7 @@ header_error:
 static /* const */ char optimize__doc__[] =
 "optimize(string[,header[,buflen]]) -- Optimize the representation of the "
 "compressed data, returning a string containing the compressed data.\n"
+"string - Any bytes-like object (bytes, bytearray, memoryview, ...) or str.\n"
 "header - Metadata header is included in input (default: True).\n"
 "buflen - If header is False, a buffer length in bytes must be given that "
 "will fit the input/output.\n"
@@ -738,6 +890,8 @@ static PyObject *
 optimize(PyObject *dummy, PyObject *args)
 {
     PyObject *result_str;
+    PyObject *input_obj;
+    lzo_input_buffer input;
     const lzo_bytep in;
     lzo_bytep in_buf;
     lzo_bytep out;
@@ -751,8 +905,12 @@ optimize(PyObject *dummy, PyObject *args)
 
     /* init */
     UNUSED(dummy);
-    if (!PyArg_ParseTuple(args, "s#|ii", &in, &len, &header, &buflen))
+    if (!PyArg_ParseTuple(args, "O|ii", &input_obj, &header, &buflen))
         return NULL;
+    if (lzo_input_get(input_obj, &input) < 0)
+        return NULL;
+    in = (const lzo_bytep) input.buf;
+    len = input.len;
     if (header) {
         if (len < 5 + 3 || in[0] < 0xf0 || in[0] > 0xf1)
             goto header_error;
@@ -765,7 +923,10 @@ optimize(PyObject *dummy, PyObject *args)
             goto header_error;
     }
     else {
-        if (buflen < 0) return PyErr_Format(LzoError, "Argument buflen required for headerless optimization");
+        if (buflen < 0) {
+            lzo_input_release(&input);
+            return PyErr_Format(LzoError, "Argument buflen required for headerless optimization");
+        }
         out_len = buflen;
         in_len = len;
     }
@@ -783,10 +944,13 @@ optimize(PyObject *dummy, PyObject *args)
      * validated with lzo1x_decompress_safe() before the optimizer sees it.
      */
     in_buf = (lzo_bytep) PyMem_Malloc((size_t) len + LZO_OPTIMIZE_SLACK);
-    if (in_buf == NULL)
+    if (in_buf == NULL) {
+        lzo_input_release(&input);
         return PyErr_NoMemory();
+    }
     if (len > 0)
         memcpy(in_buf, in, (size_t) len);
+    lzo_input_release(&input);
     memset(in_buf + len, 0, LZO_OPTIMIZE_SLACK);
     out = (lzo_bytep) PyMem_Malloc((size_t) out_len + LZO_OPTIMIZE_SLACK);
     if (out == NULL)
@@ -832,6 +996,7 @@ optimize(PyObject *dummy, PyObject *args)
     return result_str;
 
 header_error:
+    lzo_input_release(&input);
     PyErr_SetString(LzoError, "Header error - invalid compressed data");
     return NULL;
 }
@@ -1234,6 +1399,7 @@ error:
 static /* const */ char lzop_compress__doc__[] =
 "lzop_compress(string[,level]) -- Compress string into a complete LZOP file,\n"
 "including the lzop magic, header and block checksums.\n"
+"string - Any bytes-like object (bytes, bytearray, memoryview, ...) or str.\n"
 "level - Compression level from 1 (fastest, default) to 9 (best), using\n"
 "the same method mapping as the lzop utility.\n"
 ;
@@ -1241,7 +1407,8 @@ static /* const */ char lzop_compress__doc__[] =
 static PyObject *
 lzop_compress(PyObject *dummy, PyObject *args)
 {
-    const char *in_chars;
+    PyObject *input_obj;
+    lzo_input_buffer input;
     const unsigned char *in;
     Py_ssize_t py_len;
     size_t len, block_count, out_cap, comp_buf_len, wrk_size;
@@ -1258,15 +1425,21 @@ lzop_compress(PyObject *dummy, PyObject *args)
     PyObject *result = NULL;
 
     UNUSED(dummy);
-    if (!PyArg_ParseTuple(args, "s#|i", &in_chars, &py_len, &level))
+    if (!PyArg_ParseTuple(args, "O|i", &input_obj, &level))
         return NULL;
-    if (py_len < 0)
+    if (lzo_input_get(input_obj, &input) < 0)
         return NULL;
+    py_len = input.len;
+    if (py_len < 0) {
+        lzo_input_release(&input);
+        return NULL;
+    }
     if (level < 1 || level > 9) {
+        lzo_input_release(&input);
         PyErr_SetString(LzoError, "LZOP error - compression level must be between 1 and 9");
         return NULL;
     }
-    in = (const unsigned char *) in_chars;
+    in = (const unsigned char *) input.buf;
     len = (size_t) py_len;
 
     if (level == 1) {
@@ -1289,6 +1462,7 @@ lzop_compress(PyObject *dummy, PyObject *args)
     block_count = (len + LZOP_BLOCK_SIZE - 1) / LZOP_BLOCK_SIZE;
     if (len > (size_t) PY_SSIZE_T_MAX - LZOP_HEADER_SIZE - 4 ||
         block_count > ((size_t) PY_SSIZE_T_MAX - LZOP_HEADER_SIZE - 4 - len) / 12) {
+        lzo_input_release(&input);
         PyErr_SetString(LzoError, "LZOP error - input too large");
         return NULL;
     }
@@ -1296,8 +1470,10 @@ lzop_compress(PyObject *dummy, PyObject *args)
     comp_buf_len = LZOP_MAX_COMPRESSED(LZOP_BLOCK_SIZE);
 
     out_buf = (unsigned char *) PyMem_Malloc(out_cap);
-    if (out_buf == NULL)
-        return PyErr_NoMemory();
+    if (out_buf == NULL) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
     comp_buf = (unsigned char *) PyMem_Malloc(comp_buf_len);
     if (comp_buf == NULL) {
         PyErr_NoMemory();
@@ -1370,6 +1546,7 @@ lzop_compress(PyObject *dummy, PyObject *args)
                                        (Py_ssize_t) (op - out_buf));
 
 cleanup:
+    lzo_input_release(&input);
     PyMem_Free(wrkmem);
     PyMem_Free(comp_buf);
     PyMem_Free(out_buf);
@@ -1379,20 +1556,29 @@ cleanup:
 static /* const */ char lzop_decompress__doc__[] =
 "lzop_decompress(string) -- Decompress a complete LZOP file (or a sequence\n"
 "of concatenated LZOP members), returning the uncompressed data.\n"
+"string - Any bytes-like object (bytes, bytearray, memoryview, ...) or str.\n"
 ;
 
 static PyObject *
 lzop_decompress(PyObject *dummy, PyObject *args)
 {
-    const char *in_chars;
-    Py_ssize_t len;
+    PyObject *input_obj;
+    lzo_input_buffer input;
+    PyObject *result;
 
     UNUSED(dummy);
-    if (!PyArg_ParseTuple(args, "s#", &in_chars, &len))
+    if (!PyArg_ParseTuple(args, "O", &input_obj))
         return NULL;
-    if (len < 0)
+    if (lzo_input_get(input_obj, &input) < 0)
         return NULL;
-    return lzop_decompress_bytes((const unsigned char *) in_chars, (size_t) len);
+    if (input.len < 0) {
+        lzo_input_release(&input);
+        return NULL;
+    }
+    result = lzop_decompress_bytes((const unsigned char *) input.buf,
+                                    (size_t) input.len);
+    lzo_input_release(&input);
+    return result;
 }
 
 
@@ -1403,6 +1589,7 @@ lzop_decompress(PyObject *dummy, PyObject *args)
 static /* const */ char adler32__doc__[] =
 "adler32(string) -- Compute an Adler-32 checksum of string, using "
 "a default starting value, and returning an integer value.\n"
+"string - Any bytes-like object (bytes, bytearray, memoryview, ...) or str.\n"
 "adler32(string, value) -- Compute an Adler-32 checksum of string, using "
 "the starting value provided, and returning an integer value\n"
 ;
@@ -1410,21 +1597,26 @@ static /* const */ char adler32__doc__[] =
 static PyObject *
 adler32(PyObject *dummy, PyObject *args)
 {
-    char *buf;
-    Py_ssize_t len;
+    PyObject *input_obj;
+    lzo_input_buffer input;
+    PyObject *result;
     unsigned long val = 1; /* == lzo_adler32(0, NULL, 0); */
 
     UNUSED(dummy);
-    if (!PyArg_ParseTuple(args, "s#|l", &buf, &len, &val))
+    if (!PyArg_ParseTuple(args, "O|l", &input_obj, &val))
         return NULL;
-    if (len > 0)
+    if (lzo_input_get(input_obj, &input) < 0)
+        return NULL;
+    if (input.len > 0)
     {
         Py_BEGIN_ALLOW_THREADS
-        val = lzo_adler32((lzo_uint32)val, (const lzo_bytep)buf, len);
+        val = lzo_adler32((lzo_uint32)val, (const lzo_bytep)input.buf, input.len);
         Py_END_ALLOW_THREADS
     }
+    lzo_input_release(&input);
 
-    return PyLong_FromLong(val);
+    result = PyLong_FromLong(val);
+    return result;
 }
 
 
@@ -1435,6 +1627,7 @@ adler32(PyObject *dummy, PyObject *args)
 static /* const */ char crc32__doc__[] =
 "crc32(string) -- Compute a CRC-32 checksum of string, using "
 "a default starting value, and returning an integer value.\n"
+"string - Any bytes-like object (bytes, bytearray, memoryview, ...) or str.\n"
 "crc32(string, value) -- Compute a CRC-32 checksum of string, using "
 "the starting value provided, and returning an integer value.\n"
 ;
@@ -1442,16 +1635,21 @@ static /* const */ char crc32__doc__[] =
 static PyObject *
 crc32(PyObject *dummy, PyObject *args)
 {
-    char *buf;
-    Py_ssize_t len;
+    PyObject *input_obj;
+    lzo_input_buffer input;
+    PyObject *result;
     unsigned long val = 0; /* == lzo_crc32(0, NULL, 0); */
 
     UNUSED(dummy);
-    if (!PyArg_ParseTuple(args, "s#|l", &buf, &len, &val))
+    if (!PyArg_ParseTuple(args, "O|l", &input_obj, &val))
         return NULL;
-    if (len > 0)
-        val = lzo_crc32((lzo_uint32)val, (const lzo_bytep)buf, len);
-    return PyLong_FromLong(val);
+    if (lzo_input_get(input_obj, &input) < 0)
+        return NULL;
+    if (input.len > 0)
+        val = lzo_crc32((lzo_uint32)val, (const lzo_bytep)input.buf, input.len);
+    lzo_input_release(&input);
+    result = PyLong_FromLong(val);
+    return result;
 }
 
 

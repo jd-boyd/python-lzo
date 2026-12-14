@@ -34,6 +34,24 @@ Python-LZO provides Python bindings for LZO, i.e. you can access
 the LZO library from your Python scripts thereby compressing ordinary
 Python strings.
 
+# Buffer protocol input
+
+Every function that takes data (`compress`, `decompress`, `optimize`,
+`lzop_compress`, `lzop_decompress`, `adler32` and `crc32`) accepts any
+bytes-like object supporting the buffer protocol, including `bytes`,
+`bytearray` and `memoryview`, as well as `str` (encoded as UTF-8).  The
+buffer is read in place, so no temporary `bytes` copy is made; for example
+a `memoryview` over `multiprocessing.shared_memory` can be passed directly
+to `decompress()`.
+
+```py
+import lzo
+
+data = bytearray(b"hello world" * 100)
+compressed = lzo.compress(memoryview(data))
+assert lzo.decompress(memoryview(compressed)) == data
+```
+
 
 # LZOP files
 
