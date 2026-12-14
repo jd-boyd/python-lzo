@@ -34,6 +34,8 @@ import base64
 import inspect
 import pytest
 import random
+import shutil
+import subprocess
 import sys, string
 
 # update sys.path when running in the build directory
@@ -179,6 +181,178 @@ if sys.maxsize > 1<<32 and not is_pypy():
     # On PyPy it raises MemoryError.
     def test_lzo_compress_extremely_big():
         b = lzo.compress(bytes(bytearray((1024**3)*2)))
+
+
+# ***********************************************************************
+#  LZOP container format (https://github.com/jd-boyd/python-lzo/issues/67)
+# ***********************************************************************
+
+# Fixtures produced by lzop 1.04 / LZO 2.10.  Keeping them inline means the
+# reader is tested even on CI machines without the lzop utility installed.
+LZOP_SAMPLE = b"hello world\n" * 100
+LZOP_FIXTURES = {
+    # default flags: Adler-32 checksum of uncompressed data, stored name
+    "default": (
+        "iUxaTwANChoKEEAgoAlAAgEDAAABAACBtGsfsiUAAAAACnNhbXBsZS50eHRz9QgRAAAEsAAAACm0"
+        "MLfoCWhlbGxvIHdvcmxkCiAAAAAAdywADXJsZApoZWxsbyB3b3JsZAoRAAAAAAAA",
+        LZOP_SAMPLE,
+    ),
+    # --crc32: CRC-32 header and block checksums
+    "crc32": (
+        "iUxaTwANChoKEEAgoBABAQUDABEAAACBtGsfsiUAAAAACnNhbXBsZS50eHRfy+SDAAAEsAAAACld"
+        "sPkuCWhlbGxvIHdvcmxkCiAAAAAAdywADXJsZApoZWxsbyB3b3JsZAoRAAAAAAAA",
+        LZOP_SAMPLE,
+    ),
+    # -F: no checksums at all
+    "no_checksum": (
+        "iUxaTwANChoKEEAgoAlAAQUDAAAAAACBtGsfsiUAAAAACnNhbXBsZS50eHR0MAgTAAAEsAAAACkJ"
+        "aGVsbG8gd29ybGQKIAAAAAB3LAANcmxkCmhlbGxvIHdvcmxkChEAAAAAAAA=",
+        LZOP_SAMPLE,
+    ),
+    # a stored (uncompressed) block
+    "stored": (
+        "iUxaTwANChoKEEAgoAlAAQUDAAABAACBtGsfsjAAAAAACHRpbnkudHh0ZVgHXwAAAAMAAAADAk0B"
+        "J2FiYwAAAAA=",
+        b"abc",
+    ),
+    "empty": (
+        "iUxaTwANChoKEEAgoAlAAQUDAAABAACBtGsfsjAAAAAACWVtcHR5LnR4dG0ZB8sAAAAA",
+        b"",
+    ),
+    # stdin/stdout flags and an empty file name
+    "stdin": (
+        "iUxaTwANChoKEEAgoAlAAQUDAAANAAAAAGsfsl0AAAAAACsjAwkAAASwAAAAKbQwt+gJaGVs"
+        "bG8gd29ybGQKIAAAAAB3LAANcmxkCmhlbGxvIHdvcmxkChEAAAAAAAA=",
+        LZOP_SAMPLE,
+    ),
+    # F_H_PATH: a path was stored in the header
+    "path": (
+        "iUxaTwANChoKEEAgoBABAQUDACABAACBtGsfsl0AAAAAEHN1Yi9wYXRobmFtZS50eHSswAp/AAAD"
+        "6AAAACCq9NTQAnh4eHh4IAAAALYQAAx4eHh4eHh4eHh4eHh4eHgRAAAAAAAA",
+        b"x" * 1000,
+    ),
+    # multipart archive: two members concatenated in one file
+    "multipart": (
+        "iUxaTwANChoKEEAgoAlAAQUDAAQJAACBtGsfsmIAAAAABmYxLnR4dFhlBm4AAAAKAAAAChUPA4Fo"
+        "ZWxsbyBvbmUKAAAAAIlMWk8ADQoaChBAIKAJQAEFAwAECQAAgbRrH7JiAAAAAAZmMi50eHRYagZvAAAA"
+        "DgAAAA4oQQUTaGVsbG8gdHdvIHR3bwoAAAAA",
+        b"hello one\nhello two two\n",
+    ),
+}
+
+
+def _randbytes(n, seed):
+    rnd = random.Random(seed)
+    if hasattr(rnd, "randbytes"):
+        return rnd.randbytes(n)
+    return bytes(rnd.getrandbits(8) for _ in range(n))
+
+
+@pytest.mark.parametrize("name", sorted(LZOP_FIXTURES))
+@pytest.mark.parametrize("api", ["lzop_decompress", "decompress"])
+def test_lzop_read_fixtures(name, api):
+    payload, expected = LZOP_FIXTURES[name]
+    data = base64.b64decode(payload)
+    if api == "lzop_decompress":
+        assert lzo.lzop_decompress(data) == expected
+    else:
+        # decompress() auto-detects the lzop magic when header=True
+        assert lzo.decompress(data) == expected
+
+
+@pytest.mark.parametrize("level", [1, 5, 9])
+def test_lzop_roundtrip(level):
+    for src in [b"", b"abc", LZOP_SAMPLE, b"abcdefgh" * 40000,
+                _randbytes(300000, 17)]:
+        compressed = lzo.lzop_compress(src, level)
+        assert compressed.startswith(b"\x89LZO\x00\r\n\x1a\n")
+        assert lzo.lzop_decompress(compressed) == src
+        assert lzo.decompress(compressed) == src
+
+
+def test_lzop_bad_level():
+    for level in (0, -1, 10):
+        with pytest.raises(lzo.error):
+            lzo.lzop_compress(b"hello", level)
+
+
+@pytest.mark.parametrize("name", sorted(LZOP_FIXTURES))
+def test_lzop_rejects_corrupt_input(name):
+    payload, expected = LZOP_FIXTURES[name]
+    data = bytearray(base64.b64decode(payload))
+
+    # truncated at every byte of the header/block/EOF marker
+    for cut in range(len(data)):
+        try:
+            out = lzo.lzop_decompress(bytes(data[:cut]))
+        except lzo.error:
+            continue
+        # A multipart stream can legitimately be truncated exactly on a
+        # member boundary, leaving the preceding complete member.
+        if name == "multipart" and out == b"hello one\n":
+            continue
+        raise AssertionError("truncated input accepted at %d" % cut)
+
+    # flip the header checksum
+    bad = bytearray(data)
+    bad[9] ^= 0x01
+    with pytest.raises(lzo.error):
+        lzo.lzop_decompress(bytes(bad))
+
+    # change block data (any checksummed fixture must reject this)
+    if name in ("default", "crc32", "stored", "stdin", "path", "multipart"):
+        bad = bytearray(data)
+        bad[-5] ^= 0x01
+        with pytest.raises(lzo.error):
+            lzo.lzop_decompress(bytes(bad))
+
+
+def test_lzop_rejects_bad_magic_and_garbage():
+    with pytest.raises(lzo.error):
+        lzo.lzop_decompress(b"")
+    with pytest.raises(lzo.error):
+        lzo.lzop_decompress(b"not an lzop file")
+    with pytest.raises(lzo.error):
+        lzo.decompress(b"\x89LZO\x00\r\n\x1a\n" + b"x" * 16)
+
+    rnd = random.Random(20240220)
+    for _ in range(200):
+        payload = b"\x89LZO\x00\r\n\x1a\n" + \
+            bytes(rnd.getrandbits(8) for _ in range(rnd.choice([0, 5, 32, 128])))
+        try:
+            lzo.lzop_decompress(payload)
+        except lzo.error:
+            pass
+
+
+def test_lzop_rejects_bogus_block_size():
+    payload = base64.b64decode(LZOP_FIXTURES["default"][0])
+    # header is 48 bytes; block starts with dst_len, src_len
+    for dst_len in (0xffffffff, 0x04000001, 0x00100000):
+        bad = bytearray(payload)
+        bad[48:52] = dst_len.to_bytes(4, "big")
+        # remove any remaining data so the size check triggers first
+        with pytest.raises(lzo.error):
+            lzo.lzop_decompress(bytes(bad))
+
+
+@pytest.mark.skipif(shutil.which("lzop") is None, reason="lzop utility not installed")
+@pytest.mark.parametrize("level", [1, 5, 9])
+def test_lzop_utility_interop(tmp_path, level):
+    src = LZOP_SAMPLE + bytes(range(256)) * 1100
+    compressed = lzo.lzop_compress(src, level)
+    out_path = tmp_path / ("roundtrip-%d.lzo" % level)
+    out_path.write_bytes(compressed)
+    subprocess.run(["lzop", "-t", str(out_path)], check=True,
+                   stdout=subprocess.DEVNULL)
+
+    # and in the other direction: lzop writes, python-lzo reads
+    src_path = tmp_path / "input.txt"
+    src_path.write_bytes(src)
+    lzo_path = tmp_path / ("from-lzop-%d.lzo" % level)
+    subprocess.run(["lzop", "-f", "-%d" % level, "-o", str(lzo_path),
+                    str(src_path)], check=True, stdout=subprocess.DEVNULL)
+    assert lzo.lzop_decompress(lzo_path.read_bytes()) == src
 
 
 # ***********************************************************************

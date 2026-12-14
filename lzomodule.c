@@ -79,11 +79,53 @@
 #define LZO_MAX_EXPANSION   256
 #define LZO_EXPANSION_SLACK 65536
 
+/* LZOP container format (issue #67).  The 5-byte header written by
+ * compress() is python-lzo's own format and is unrelated to the lzop file
+ * format, which wraps LZO1X streams in a magic number, a file header and
+ * 256 KiB blocks. */
+#define LZOP_MAGIC_SIZE        9
+#define LZOP_VERSION           0x1040
+#define LZOP_VERSION_NEEDED    0x0940
+#define LZOP_BLOCK_SIZE        (256u * 1024u)
+#define LZOP_MAX_BLOCK_SIZE    (64u * 1024u * 1024u)
+#define LZOP_HEADER_SIZE       38   /* magic + fixed header + checksum */
+#define LZOP_MAX_COMPRESSED(x) ((size_t) (x) + (size_t) (x) / 16 + 64 + 3)
+
+#define LZOP_F_ADLER32_D       0x00000001u
+#define LZOP_F_ADLER32_C       0x00000002u
+#define LZOP_F_STDIN           0x00000004u
+#define LZOP_F_STDOUT          0x00000008u
+#define LZOP_F_NAME_DEFAULT    0x00000010u
+#define LZOP_F_DOSISH          0x00000020u
+#define LZOP_F_H_EXTRA_FIELD   0x00000040u
+#define LZOP_F_H_GMTDIFF       0x00000080u
+#define LZOP_F_CRC32_D         0x00000100u
+#define LZOP_F_CRC32_C         0x00000200u
+#define LZOP_F_MULTIPART       0x00000400u
+#define LZOP_F_H_FILTER        0x00000800u
+#define LZOP_F_H_CRC32         0x00001000u
+#define LZOP_F_H_PATH          0x00002000u
+#define LZOP_F_OS_MASK         0xff000000u
+#define LZOP_F_OS_UNIX         0x03000000u
+#define LZOP_F_CS_MASK         0x00f00000u
+#define LZOP_F_MASK            0x00003fffu
+#define LZOP_F_RESERVED        ((~(LZOP_F_MASK | LZOP_F_OS_MASK | LZOP_F_CS_MASK)) & 0xffffffffu)
+
+#define LZOP_METHOD_LZO1X_1     1
+#define LZOP_METHOD_LZO1X_1_15  2
+#define LZOP_METHOD_LZO1X_999   3
+
+static const unsigned char lzop_magic[LZOP_MAGIC_SIZE] = {
+    0x89, 0x4c, 0x5a, 0x4f, 0x00, 0x0d, 0x0a, 0x1a, 0x0a
+};
+
 static PyObject *LzoError;
 
 // custom function type definitions to allow compatibility of various algorithms
 typedef int (*lzo_compress_fn)(const lzo_bytep, lzo_uint, lzo_bytep, lzo_uintp, lzo_voidp);
 typedef int (*lzo_decompress_fn)(const lzo_bytep, lzo_uint, lzo_bytep, lzo_uintp, lzo_voidp /* NOT USED */);
+
+static PyObject *lzop_decompress_bytes(const unsigned char *in, size_t in_len);
 
 /***********************************************************************
 // compress
@@ -555,7 +597,8 @@ lzo1a_decompress_checked(const lzo_bytep in, lzo_uint in_len,
 
 static /* const */ char decompress__doc__[] =
 "decompress(string[,header[,buflen[,algorithm]]]) -- Decompress the data in string, returning a string containing the decompressed data.\n"
-"header - Metadata header is included in input (default: True).\n"
+"header - Metadata header is included in input (default: True).  LZOP container\n"
+"files are also accepted when header is True.\n"
 "buflen - If header is False, a buffer length in bytes must be given that "
 "will fit the output.\n"
 "algorithm (keyword argument) - can be either LZO1, LZO1A, LZO1B, LZO1C, LZO1F, LZO1X, LZO1Y, LZO1Z, LZO2A."
@@ -584,6 +627,11 @@ decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
     UNUSED(dummy);
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "s#|ii$s", argnames, &in, &len, &header, &buflen, &algorithm))
         return NULL;
+    /* Accept lzop container files transparently when the python-lzo header
+     * is expected; no valid python-lzo stream can start with the lzop magic. */
+    if (header && len >= LZOP_MAGIC_SIZE &&
+        memcmp(in, lzop_magic, LZOP_MAGIC_SIZE) == 0)
+        return lzop_decompress_bytes((const unsigned char *) in, (size_t) len);
     if (header) {
         if (len < 5 + 3 || in[0] < 0xf0 || in[0] > 0xf1)
             goto header_error;
@@ -790,6 +838,565 @@ header_error:
 
 
 /***********************************************************************
+// LZOP container format (issue #67)
+//
+// lzop wraps LZO1X streams in a container: a 9-byte magic, a header with
+// metadata and a checksum, then 256 KiB blocks ending with a zero-length
+// block.  Every block records its uncompressed and stored size and may
+// carry Adler-32 or CRC-32 checksums.  The format is documented by the
+// lzop sources (lzop.c, p_lzo.c) and is unrelated to the 5-byte header
+// used by compress()/decompress().
+************************************************************************/
+
+static unsigned
+lzop_get_be16(const unsigned char *p)
+{
+    return ((unsigned) p[0] << 8) | (unsigned) p[1];
+}
+
+static lzo_uint32_t
+lzop_get_be32(const unsigned char *p)
+{
+    return ((lzo_uint32_t) p[0] << 24) |
+           ((lzo_uint32_t) p[1] << 16) |
+           ((lzo_uint32_t) p[2] << 8) |
+           (lzo_uint32_t) p[3];
+}
+
+static void
+lzop_set_be16(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char) ((v >> 8) & 0xff);
+    p[1] = (unsigned char) (v & 0xff);
+}
+
+static void
+lzop_set_be32(unsigned char *p, lzo_uint32_t v)
+{
+    p[0] = (unsigned char) ((v >> 24) & 0xff);
+    p[1] = (unsigned char) ((v >> 16) & 0xff);
+    p[2] = (unsigned char) ((v >> 8) & 0xff);
+    p[3] = (unsigned char) (v & 0xff);
+}
+
+static lzo_uint32_t
+lzop_checksum(int use_crc, const unsigned char *buf, size_t len)
+{
+    if (use_crc)
+        return (lzo_uint32_t) lzo_crc32(0, (const lzo_bytep) buf, (lzo_uint) len);
+    return (lzo_uint32_t) lzo_adler32(1, (const lzo_bytep) buf, (lzo_uint) len);
+}
+
+static int
+lzop_read_u32(const unsigned char *in, size_t in_len, size_t *pos,
+              lzo_uint32_t *out)
+{
+    if (*pos > in_len || in_len - *pos < 4) {
+        PyErr_SetString(LzoError, "LZOP error - truncated input");
+        return 0;
+    }
+    *out = lzop_get_be32(in + *pos);
+    *pos += 4;
+    return 1;
+}
+
+static int
+lzop_parse_header(const unsigned char *in, size_t in_len, size_t *pos,
+                  lzo_uint32_t *flags_out)
+{
+    size_t p = *pos;
+    size_t header_start;
+    size_t name_len;
+    lzo_uint32_t version, version_needed, flags, header_checksum, expected;
+    lzo_uint32_t filter;
+    unsigned method, level;
+    int use_crc;
+
+    if (in_len - p < LZOP_MAGIC_SIZE ||
+        memcmp(in + p, lzop_magic, LZOP_MAGIC_SIZE) != 0) {
+        PyErr_SetString(LzoError, "LZOP error - not an lzop file");
+        return -1;
+    }
+    p += LZOP_MAGIC_SIZE;
+    header_start = p;
+
+    if (in_len - p < 12) {
+        PyErr_SetString(LzoError, "LZOP error - truncated header");
+        return -1;
+    }
+    version = lzop_get_be16(in + p); p += 2;
+    if (version < 0x0940) {
+        PyErr_SetString(LzoError, "LZOP error - unsupported old lzop version");
+        return -1;
+    }
+    p += 2; /* lib_version */
+    version_needed = lzop_get_be16(in + p); p += 2;
+    method = in[p++];
+    level = in[p++];
+    flags = lzop_get_be32(in + p); p += 4;
+
+    if (version_needed > LZOP_VERSION) {
+        PyErr_SetString(LzoError, "LZOP error - file requires a newer lzop version");
+        return -1;
+    }
+    if (method < LZOP_METHOD_LZO1X_1 || method > LZOP_METHOD_LZO1X_999) {
+        PyErr_SetString(LzoError, "LZOP error - unsupported compression method");
+        return -1;
+    }
+    if (level < 1 || level > 9) {
+        PyErr_SetString(LzoError, "LZOP error - invalid compression level");
+        return -1;
+    }
+
+    if (flags & LZOP_F_H_FILTER) {
+        if (in_len - p < 4) {
+            PyErr_SetString(LzoError, "LZOP error - truncated header");
+            return -1;
+        }
+        filter = lzop_get_be32(in + p); p += 4;
+        if (filter != 0) {
+            PyErr_SetString(LzoError, "LZOP error - filters are not supported");
+            return -1;
+        }
+    }
+
+    /* mode, mtime_low, mtime_high */
+    if (in_len - p < 12) {
+        PyErr_SetString(LzoError, "LZOP error - truncated header");
+        return -1;
+    }
+    p += 12;
+    if (in_len - p < 1) {
+        PyErr_SetString(LzoError, "LZOP error - truncated header");
+        return -1;
+    }
+    name_len = in[p++];
+    if (in_len - p < name_len) {
+        PyErr_SetString(LzoError, "LZOP error - truncated header");
+        return -1;
+    }
+    p += name_len;
+    if (in_len - p < 4) {
+        PyErr_SetString(LzoError, "LZOP error - truncated header");
+        return -1;
+    }
+    header_checksum = lzop_get_be32(in + p);
+    use_crc = (flags & LZOP_F_H_CRC32) != 0;
+    expected = lzop_checksum(use_crc, in + header_start, p - header_start);
+    if (header_checksum != expected) {
+        PyErr_SetString(LzoError, "LZOP error - header checksum mismatch");
+        return -1;
+    }
+    p += 4;
+
+    if (flags & LZOP_F_RESERVED) {
+        PyErr_SetString(LzoError, "LZOP error - unknown header flags");
+        return -1;
+    }
+    if (((flags & LZOP_F_ADLER32_C) && !(flags & LZOP_F_ADLER32_D)) ||
+        ((flags & LZOP_F_CRC32_C) && !(flags & LZOP_F_CRC32_D))) {
+        PyErr_SetString(LzoError, "LZOP error - invalid checksum flags");
+        return -1;
+    }
+
+    if (flags & LZOP_F_H_EXTRA_FIELD) {
+        size_t extra_start;
+        lzo_uint32_t extra_len, extra_checksum;
+        if (in_len - p < 4) {
+            PyErr_SetString(LzoError, "LZOP error - truncated extra field");
+            return -1;
+        }
+        extra_start = p;
+        extra_len = lzop_get_be32(in + p); p += 4;
+        if ((size_t) extra_len > in_len - p) {
+            PyErr_SetString(LzoError, "LZOP error - truncated extra field");
+            return -1;
+        }
+        p += (size_t) extra_len;
+        if (in_len - p < 4) {
+            PyErr_SetString(LzoError, "LZOP error - truncated extra field");
+            return -1;
+        }
+        extra_checksum = lzop_get_be32(in + p);
+        expected = lzop_checksum(use_crc, in + extra_start, p - extra_start);
+        if (extra_checksum != expected) {
+            PyErr_SetString(LzoError, "LZOP error - extra field checksum mismatch");
+            return -1;
+        }
+        p += 4;
+    }
+
+    *pos = p;
+    *flags_out = flags;
+    return 0;
+}
+
+static PyObject *
+lzop_decompress_bytes(const unsigned char *in, size_t in_len)
+{
+    unsigned char *out = NULL;
+    size_t out_len = 0;
+    size_t out_cap = 0;
+    size_t pos = 0;
+    int members = 0;
+
+    if (in_len == 0) {
+        PyErr_SetString(LzoError, "LZOP error - empty input");
+        return NULL;
+    }
+
+    while (pos < in_len) {
+        lzo_uint32_t flags;
+
+        if (members > 0) {
+            size_t remaining = in_len - pos;
+            if (remaining < LZOP_MAGIC_SIZE ||
+                memcmp(in + pos, lzop_magic, LZOP_MAGIC_SIZE) != 0) {
+                /* lzop tolerates trailing zero padding, but not garbage. */
+                size_t i;
+                int all_zero = 1;
+                for (i = pos; i < in_len; i++) {
+                    if (in[i] != 0) {
+                        all_zero = 0;
+                        break;
+                    }
+                }
+                if (all_zero)
+                    break;
+                PyErr_SetString(LzoError, "LZOP error - trailing garbage");
+                goto error;
+            }
+        }
+        if (lzop_parse_header(in, in_len, &pos, &flags) < 0)
+            goto error;
+        members++;
+
+        for (;;) {
+            lzo_uint32_t dst_len, src_len;
+            lzo_uint32_t d_adler = 1, d_crc = 0;
+            lzo_uint32_t c_adler = 1, c_crc = 0;
+            const unsigned char *src;
+            const unsigned char *dst;
+            unsigned char *decomp = NULL;
+            int src_is_compressed;
+            int err;
+            lzo_uint new_len;
+
+            if (!lzop_read_u32(in, in_len, &pos, &dst_len))
+                goto error;
+            if (dst_len == 0)
+                break;
+            if (dst_len == 0xffffffffu || dst_len > LZOP_MAX_BLOCK_SIZE) {
+                PyErr_SetString(LzoError, "LZOP error - invalid block size");
+                goto error;
+            }
+            if (!lzop_read_u32(in, in_len, &pos, &src_len))
+                goto error;
+            if (src_len == 0 || src_len > dst_len) {
+                PyErr_SetString(LzoError, "LZOP error - invalid compressed block size");
+                goto error;
+            }
+            src_is_compressed = src_len < dst_len;
+            if (src_is_compressed &&
+                (size_t) dst_len / LZO_MAX_EXPANSION >
+                    (size_t) src_len + LZO_EXPANSION_SLACK / LZO_MAX_EXPANSION) {
+                PyErr_SetString(LzoError, "LZOP error - invalid block size");
+                goto error;
+            }
+
+            if (flags & LZOP_F_ADLER32_D) {
+                if (!lzop_read_u32(in, in_len, &pos, &d_adler))
+                    goto error;
+            }
+            if (flags & LZOP_F_CRC32_D) {
+                if (!lzop_read_u32(in, in_len, &pos, &d_crc))
+                    goto error;
+            }
+            if (flags & LZOP_F_ADLER32_C) {
+                if (src_is_compressed) {
+                    if (!lzop_read_u32(in, in_len, &pos, &c_adler))
+                        goto error;
+                } else {
+                    c_adler = d_adler;
+                }
+            }
+            if (flags & LZOP_F_CRC32_C) {
+                if (src_is_compressed) {
+                    if (!lzop_read_u32(in, in_len, &pos, &c_crc))
+                        goto error;
+                } else {
+                    c_crc = d_crc;
+                }
+            }
+
+            if (pos > in_len || (size_t) src_len > in_len - pos) {
+                PyErr_SetString(LzoError, "LZOP error - truncated block");
+                goto error;
+            }
+            src = in + pos;
+            pos += (size_t) src_len;
+
+            if (src_is_compressed) {
+                if ((flags & LZOP_F_ADLER32_C) &&
+                    lzop_checksum(0, src, src_len) != c_adler) {
+                    PyErr_SetString(LzoError, "LZOP error - compressed block checksum mismatch");
+                    goto error;
+                }
+                if ((flags & LZOP_F_CRC32_C) &&
+                    lzop_checksum(1, src, src_len) != c_crc) {
+                    PyErr_SetString(LzoError, "LZOP error - compressed block checksum mismatch");
+                    goto error;
+                }
+                decomp = (unsigned char *) PyMem_Malloc((size_t) dst_len);
+                if (decomp == NULL) {
+                    PyErr_NoMemory();
+                    goto error;
+                }
+                Py_BEGIN_ALLOW_THREADS
+                new_len = (lzo_uint) dst_len;
+                err = lzo1x_decompress_safe((const lzo_bytep) src, (lzo_uint) src_len,
+                                            (lzo_bytep) decomp, &new_len, NULL);
+                Py_END_ALLOW_THREADS
+                if (err != LZO_E_OK || new_len != (lzo_uint) dst_len) {
+                    PyMem_Free(decomp);
+                    PyErr_Format(LzoError, "LZOP error - compressed data violation %i", err);
+                    goto error;
+                }
+                dst = decomp;
+            } else {
+                dst = src;
+            }
+
+            if ((flags & LZOP_F_ADLER32_D) &&
+                lzop_checksum(0, dst, dst_len) != d_adler) {
+                PyMem_Free(decomp);
+                PyErr_SetString(LzoError, "LZOP error - block checksum mismatch");
+                goto error;
+            }
+            if ((flags & LZOP_F_CRC32_D) &&
+                lzop_checksum(1, dst, dst_len) != d_crc) {
+                PyMem_Free(decomp);
+                PyErr_SetString(LzoError, "LZOP error - block checksum mismatch");
+                goto error;
+            }
+
+            if (dst_len > 0) {
+                size_t need = out_len + (size_t) dst_len;
+                if (need < out_len || need > (size_t) PY_SSIZE_T_MAX) {
+                    PyMem_Free(decomp);
+                    PyErr_SetString(LzoError, "LZOP error - output too large");
+                    goto error;
+                }
+                if (need > out_cap) {
+                    size_t new_cap = out_cap ? out_cap : 65536;
+                    unsigned char *new_out;
+                    while (new_cap < need) {
+                        if (new_cap > (size_t) PY_SSIZE_T_MAX / 2) {
+                            new_cap = need;
+                            break;
+                        }
+                        new_cap *= 2;
+                    }
+                    new_out = out == NULL
+                        ? (unsigned char *) PyMem_Malloc(new_cap)
+                        : (unsigned char *) PyMem_Realloc(out, new_cap);
+                    if (new_out == NULL) {
+                        PyMem_Free(decomp);
+                        PyErr_NoMemory();
+                        goto error;
+                    }
+                    out = new_out;
+                    out_cap = new_cap;
+                }
+                memcpy(out + out_len, dst, (size_t) dst_len);
+                out_len = need;
+            }
+            PyMem_Free(decomp);
+        }
+    }
+
+    if (members == 0) {
+        PyErr_SetString(LzoError, "LZOP error - not an lzop file");
+        goto error;
+    }
+    {
+        PyObject *result = PyBytes_FromStringAndSize((const char *) out,
+                                                     (Py_ssize_t) out_len);
+        PyMem_Free(out);
+        return result;
+    }
+
+error:
+    PyMem_Free(out);
+    return NULL;
+}
+
+static /* const */ char lzop_compress__doc__[] =
+"lzop_compress(string[,level]) -- Compress string into a complete LZOP file,\n"
+"including the lzop magic, header and block checksums.\n"
+"level - Compression level from 1 (fastest, default) to 9 (best), using\n"
+"the same method mapping as the lzop utility.\n"
+;
+
+static PyObject *
+lzop_compress(PyObject *dummy, PyObject *args)
+{
+    const char *in_chars;
+    const unsigned char *in;
+    Py_ssize_t py_len;
+    size_t len, block_count, out_cap, comp_buf_len, wrk_size;
+    size_t offset;
+    unsigned char *out_buf = NULL;
+    unsigned char *comp_buf = NULL;
+    unsigned char *op;
+    lzo_voidp wrkmem = NULL;
+    lzo_compress_fn compress_fn;
+    lzo_uint32_t flags = LZOP_F_OS_UNIX | LZOP_F_ADLER32_D;
+    unsigned method, header_level;
+    int level = 1;
+    int err;
+    PyObject *result = NULL;
+
+    UNUSED(dummy);
+    if (!PyArg_ParseTuple(args, "s#|i", &in_chars, &py_len, &level))
+        return NULL;
+    if (py_len < 0)
+        return NULL;
+    if (level < 1 || level > 9) {
+        PyErr_SetString(LzoError, "LZOP error - compression level must be between 1 and 9");
+        return NULL;
+    }
+    in = (const unsigned char *) in_chars;
+    len = (size_t) py_len;
+
+    if (level == 1) {
+        method = LZOP_METHOD_LZO1X_1_15;
+        header_level = 1;
+        compress_fn = &lzo1x_1_15_compress;
+        wrk_size = LZO1X_1_15_MEM_COMPRESS;
+    } else if (level <= 6) {
+        method = LZOP_METHOD_LZO1X_1;
+        header_level = 5;
+        compress_fn = &lzo1x_1_compress;
+        wrk_size = LZO1X_1_MEM_COMPRESS;
+    } else {
+        method = LZOP_METHOD_LZO1X_999;
+        header_level = (unsigned) level;
+        compress_fn = &lzo1x_999_compress;
+        wrk_size = LZO1X_999_MEM_COMPRESS;
+    }
+
+    block_count = (len + LZOP_BLOCK_SIZE - 1) / LZOP_BLOCK_SIZE;
+    if (len > (size_t) PY_SSIZE_T_MAX - LZOP_HEADER_SIZE - 4 ||
+        block_count > ((size_t) PY_SSIZE_T_MAX - LZOP_HEADER_SIZE - 4 - len) / 12) {
+        PyErr_SetString(LzoError, "LZOP error - input too large");
+        return NULL;
+    }
+    out_cap = LZOP_HEADER_SIZE + len + block_count * 12 + 4;
+    comp_buf_len = LZOP_MAX_COMPRESSED(LZOP_BLOCK_SIZE);
+
+    out_buf = (unsigned char *) PyMem_Malloc(out_cap);
+    if (out_buf == NULL)
+        return PyErr_NoMemory();
+    comp_buf = (unsigned char *) PyMem_Malloc(comp_buf_len);
+    if (comp_buf == NULL) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+    wrkmem = (lzo_voidp) PyMem_Malloc(wrk_size);
+    if (wrkmem == NULL) {
+        PyErr_NoMemory();
+        goto cleanup;
+    }
+
+    memcpy(out_buf, lzop_magic, LZOP_MAGIC_SIZE);
+    op = out_buf + LZOP_MAGIC_SIZE;
+    lzop_set_be16(op, LZOP_VERSION); op += 2;
+    lzop_set_be16(op, (unsigned) (lzo_version() & 0xffff)); op += 2;
+    lzop_set_be16(op, LZOP_VERSION_NEEDED); op += 2;
+    *op++ = (unsigned char) method;
+    *op++ = (unsigned char) header_level;
+    lzop_set_be32(op, flags); op += 4;
+    lzop_set_be32(op, 0100644u); op += 4; /* regular file, mode 0644 */
+    lzop_set_be32(op, 0); op += 4; /* mtime low */
+    lzop_set_be32(op, 0); op += 4; /* mtime high / gmtdiff */
+    *op++ = 0; /* empty file name */
+    lzop_set_be32(op, lzop_checksum(0, out_buf + LZOP_MAGIC_SIZE,
+                                    (size_t) (op - (out_buf + LZOP_MAGIC_SIZE))));
+    op += 4;
+
+    for (offset = 0; offset < len; offset += LZOP_BLOCK_SIZE) {
+        size_t chunk_len = len - offset;
+        lzo_uint new_len = (lzo_uint) comp_buf_len;
+        lzo_uint32_t stored_len, adler;
+        const unsigned char *stored;
+
+        if (chunk_len > LZOP_BLOCK_SIZE)
+            chunk_len = LZOP_BLOCK_SIZE;
+        adler = lzop_checksum(0, in + offset, chunk_len);
+        Py_BEGIN_ALLOW_THREADS
+        err = (*compress_fn)((const lzo_bytep) (in + offset),
+                             (lzo_uint) chunk_len,
+                             (lzo_bytep) comp_buf, &new_len, wrkmem);
+        Py_END_ALLOW_THREADS
+        if (err != LZO_E_OK || (size_t) new_len > comp_buf_len) {
+            PyErr_Format(LzoError, "LZOP error - compression failed %i", err);
+            goto cleanup;
+        }
+        if ((size_t) new_len < chunk_len) {
+            stored = comp_buf;
+            stored_len = (lzo_uint32_t) new_len;
+        } else {
+            stored = in + offset;
+            stored_len = (lzo_uint32_t) chunk_len;
+        }
+        if ((size_t) (op - out_buf) + 12 + (size_t) stored_len > out_cap) {
+            PyErr_SetString(LzoError, "LZOP error - internal output size overflow");
+            goto cleanup;
+        }
+        lzop_set_be32(op, (lzo_uint32_t) chunk_len); op += 4;
+        lzop_set_be32(op, stored_len); op += 4;
+        lzop_set_be32(op, adler); op += 4;
+        memcpy(op, stored, (size_t) stored_len);
+        op += stored_len;
+    }
+    if ((size_t) (op - out_buf) + 4 > out_cap) {
+        PyErr_SetString(LzoError, "LZOP error - internal output size overflow");
+        goto cleanup;
+    }
+    lzop_set_be32(op, 0); op += 4;
+
+    result = PyBytes_FromStringAndSize((const char *) out_buf,
+                                       (Py_ssize_t) (op - out_buf));
+
+cleanup:
+    PyMem_Free(wrkmem);
+    PyMem_Free(comp_buf);
+    PyMem_Free(out_buf);
+    return result;
+}
+
+static /* const */ char lzop_decompress__doc__[] =
+"lzop_decompress(string) -- Decompress a complete LZOP file (or a sequence\n"
+"of concatenated LZOP members), returning the uncompressed data.\n"
+;
+
+static PyObject *
+lzop_decompress(PyObject *dummy, PyObject *args)
+{
+    const char *in_chars;
+    Py_ssize_t len;
+
+    UNUSED(dummy);
+    if (!PyArg_ParseTuple(args, "s#", &in_chars, &len))
+        return NULL;
+    if (len < 0)
+        return NULL;
+    return lzop_decompress_bytes((const unsigned char *) in_chars, (size_t) len);
+}
+
+
+/***********************************************************************
 // adler32
 ************************************************************************/
 
@@ -858,6 +1465,8 @@ static /* const */ PyMethodDef methods[] =
     {"compress",   (PyCFunction)compress,   METH_VARARGS | METH_KEYWORDS, compress__doc__},
     {"crc32",      (PyCFunction)crc32,      METH_VARARGS, crc32__doc__},
     {"decompress", (PyCFunction)decompress, METH_VARARGS | METH_KEYWORDS, decompress__doc__},
+    {"lzop_compress",   (PyCFunction)lzop_compress,   METH_VARARGS, lzop_compress__doc__},
+    {"lzop_decompress", (PyCFunction)lzop_decompress, METH_VARARGS, lzop_decompress__doc__},
     {"optimize",   (PyCFunction)optimize,   METH_VARARGS, optimize__doc__},
     {NULL, NULL, 0, NULL}
 };
@@ -874,6 +1483,8 @@ static /* const */ char module_documentation[]=
 "crc32(string, start)    -- Compute a CRC-32 checksum using a given starting value.\n"
 "decompress(string)      -- Decompresses a compressed string.\n"
 "decompress(string, ...) -- See help(lzo.decompress) for more options.\n"
+"lzop_compress(string)   -- Compress a string into the LZOP file format.\n"
+"lzop_decompress(string) -- Decompress an LZOP file.\n"
 "optimize(string)        -- Optimize a compressed string.\n"
 "optimize(string, ...)   -- See help(lzo.optimize) for more options.\n"
 ;

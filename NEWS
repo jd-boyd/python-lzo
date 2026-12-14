@@ -15,6 +15,12 @@ Changes in 1.17 (unreleased)
     routines, which had no safe variants, and lzo.optimize() now validates
     the stream before handing it to lzo1x_optimize().  Invalid input raises
     lzo.error instead of corrupting the heap or reading past the buffers.
+  * Support the LZOP file format (#67).  lzop_compress(data, level) produces
+    a complete lzop file and lzop_decompress(data) reads lzop files,
+    including concatenated members, stored blocks and Adler-32/CRC-32
+    checksums.  decompress() also recognizes the lzop magic when header is
+    enabled, so lzo.decompress() reads both formats; the existing 5-byte
+    header format written by compress() is unchanged.
   *
 
 Changes in 1.16 (11 Dec 2026)

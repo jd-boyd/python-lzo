@@ -35,6 +35,28 @@ the LZO library from your Python scripts thereby compressing ordinary
 Python strings.
 
 
+# LZOP files
+
+The `compress()` and `decompress()` functions use a small python-lzo
+specific header by default; that header is not the file format used by the
+`lzop` utility.  To read and write files that are compatible with `lzop`,
+use `lzop_decompress()` and `lzop_compress()`:
+
+```py
+import lzo
+
+with open("file.lzo", "rb") as f:
+    data = lzo.lzop_decompress(f.read())
+
+with open("file.lzo", "wb") as f:
+    f.write(lzo.lzop_compress(data, 9))
+```
+
+`lzo.decompress(data)` also detects the lzop magic number when `header=True`
+(the default), so it can read either python-lzo data or lzop files.  The format
+written by `lzo.compress()` is unchanged for compatibility with existing data.
+
+
 # Installation
 
 ## Pre-reqs
