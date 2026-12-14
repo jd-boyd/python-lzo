@@ -73,7 +73,23 @@ jobs:
           architecture: x64
       - name: Linux install LZO
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y liblzo2-dev
+        run: |
+          # The runner image ships a packages.microsoft.com apt source that
+          # intermittently answers 403, which makes `apt-get update` exit 100
+          # and fails the job before liblzo2-dev is ever installed. Retry the
+          # update rather than failing on a single transient response.
+          for attempt in 1 2 3 4 5; do
+            if sudo apt-get update; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "apt-get update failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "apt-get update failed (attempt $attempt/5), retrying in 10s..."
+            sleep 10
+          done
+          sudo apt-get install -y liblzo2-dev
       - name: macos install LZO
         if: runner.os == 'macOS'
         run: |
