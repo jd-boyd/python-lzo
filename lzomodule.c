@@ -68,6 +68,17 @@
 #undef UNUSED
 #define UNUSED(var)     ((void)&var)
 
+/* Slack added to the buffers handed to lzo1x_optimize(), which reads and
+ * writes a few bytes past the token it is currently looking at. */
+#define LZO_OPTIMIZE_SLACK  64
+
+/* Upper bound on how far a valid stream can expand per input byte: the
+ * longest match token (3 bytes) emits at most 286 bytes, and long literal
+ * runs carry their bytes verbatim, so ~95x is the real ceiling.  This keeps
+ * a bogus 4-byte length field from choosing the size of the allocation. */
+#define LZO_MAX_EXPANSION   256
+#define LZO_EXPANSION_SLACK 65536
+
 static PyObject *LzoError;
 
 // custom function type definitions to allow compatibility of various algorithms
@@ -102,6 +113,7 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
     lzo_uint out_len;
     lzo_uint new_len;
     Py_ssize_t len;
+    size_t out_bound;
     int level = 1;
     int header = 1;
     int err;
@@ -125,7 +137,14 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
       return NULL;
     }
 
-    if ((len + len / 16 + 64 + 3) > LZO_UINT_MAX) {
+    /* lzo2a's format expands by about 1/8 (16-bit literals and longer match
+     * codes) where the lzo1x family expands by 1/16, so sizing its output
+     * buffer with the 1/16 formula corrupts the heap on incompressible input:
+     * 4096 random bytes compress to 4597 while the old bound allowed 4419. */
+    out_bound = (size_t) len +
+                ((strcmp(algorithm, "LZO2A") == 0) ? (size_t) len / 8 + 256
+                                                   : (size_t) len / 16 + 64 + 3);
+    if (out_bound > LZO_UINT_MAX) {
       PyErr_SetString(LzoError, "Output size is larger than LZO_UINT_MAX");
       return NULL;
     }
@@ -205,7 +224,7 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
     }
 
     in_len = len;
-    out_len = in_len + in_len / 16 + 64 + 3;
+    out_len = (lzo_uint) out_bound;
 
     /* alloc buffers
      * The compressed data is produced in a plain PyMem buffer: bytes objects
@@ -274,6 +293,263 @@ compress(PyObject *dummy, PyObject *args, PyObject *kwds)
 
 
 /***********************************************************************
+// bounds-checked LZO1 / LZO1A decompression
+//
+// liblzo 2.10 only ships the fast, unchecked lzo1_decompress() and
+// lzo1a_decompress(): unlike every other LZO variant these two have no
+// *_decompress_safe() counterpart, and their only validation is an
+// ip == ip_end test applied after the data has already been decoded.  On
+// input that was not produced by the matching compressor they read and
+// write however far the stream tells them to, which corrupts the heap
+// (issue #87).  The routines below are ports of lzo-2.10/src/lzo1.c and
+// lzo-2.10/src/lzo1a.c -- same token formats, same arithmetic -- with the
+// missing bounds checks added, so they can be used on untrusted input.
+// They return the usual LZO_E_* codes.
+************************************************************************/
+
+/* token layout, from src/lzo1.c and src/lzo1a_de.h; RBITS == 5 for both */
+#define LZO1_OBITS      5
+#define LZO1_OMASK      31u                    /* (1 << OBITS) - 1 */
+#define LZO1_MSIZE      8                      /* 1 << (8 - OBITS) */
+#define LZO1_R0MIN      32                     /* RSIZE == 1 << RBITS */
+#define LZO1_R0MAX      (LZO1_R0MIN + 255)
+#define LZO1_R0FAST     (LZO1_R0MAX & ~7u)     /* 280 */
+#define LZO1_MIN_OFFSET 1
+/* length of a long match, minus the two bytes the decoder copies itself */
+#define LZO1_LONG_LEN   7                      /* MIN_MATCH_LONG - THRESHOLD */
+
+/* decode one match token; *ip_ptr has consumed the marker byte already */
+static int
+lzo1_match(lzo_uint t, const lzo_bytep *ip_ptr, const lzo_bytep ip_end,
+           lzo_bytep *op_ptr, const lzo_bytep out, const lzo_bytep op_end)
+{
+    const lzo_bytep ip = *ip_ptr;
+    lzo_bytep op = *op_ptr;
+    const lzo_bytep m_pos = op - LZO1_MIN_OFFSET;
+    lzo_uint tt;
+    lzo_uint i;
+
+    if (ip >= ip_end)
+        return LZO_E_INPUT_OVERRUN;
+    m_pos -= (lzo_uint) (t & LZO1_OMASK) |
+             ((lzo_uint) *ip++ << LZO1_OBITS);
+
+    if (t >= (lzo_uint) ((LZO1_MSIZE - 1) << LZO1_OBITS))
+    {
+        if (ip >= ip_end)
+            return LZO_E_INPUT_OVERRUN;
+        tt = LZO1_LONG_LEN + *ip++;
+    }
+    else
+    {
+        tt = t >> LZO1_OBITS;
+    }
+
+    /* m_pos has to point into what has already been decompressed */
+    if (m_pos < out || m_pos >= op)
+        return LZO_E_LOOKBEHIND_OVERRUN;
+    if (2 + tt > (lzo_uint) (op_end - op))
+        return LZO_E_OUTPUT_OVERRUN;
+
+    /* matches may overlap the bytes they produce, so copy one at a time */
+    for (i = 0; i < 2 + tt; i++)
+        *op++ = m_pos[i];
+
+    *ip_ptr = ip;
+    *op_ptr = op;
+    return LZO_E_OK;
+}
+
+static int
+lzo1_decompress_checked(const lzo_bytep in, lzo_uint in_len,
+                        lzo_bytep out, lzo_uintp out_len,
+                        lzo_voidp wrkmem)
+{
+    const lzo_bytep ip = in;
+    const lzo_bytep const ip_end = in + in_len;
+    lzo_bytep op = out;
+    lzo_bytep const op_end = out + *out_len;
+
+    UNUSED(wrkmem);
+
+    while (ip < ip_end)
+    {
+        lzo_uint t = *ip++;
+
+        if (t >= LZO1_R0MIN)
+        {
+            int err = lzo1_match(t, &ip, ip_end, &op, out, op_end);
+            if (err != LZO_E_OK)
+                return err;
+            continue;
+        }
+
+        /* a run of literals */
+        if (t == 0)                            /* an R0 run */
+        {
+            lzo_uint run;
+
+            if (ip >= ip_end)
+                return LZO_E_INPUT_OVERRUN;
+            t = *ip++;
+            if (t >= LZO1_R0FAST - LZO1_R0MIN)  /* a long R0 run */
+            {
+                t -= LZO1_R0FAST - LZO1_R0MIN;
+                if (t == 0)
+                {
+                    run = LZO1_R0FAST;
+                }
+                else
+                {
+                    /* liblzo shifts at least once (its do/while), so a
+                     * count of 1 means 512 bytes, not 256 */
+                    run = 256;
+                    do
+                    {
+                        /* give up before the run length can overflow */
+                        if (run > (lzo_uint) (op_end - op))
+                            return LZO_E_OUTPUT_OVERRUN;
+                        run <<= 1;
+                    } while (--t > 0);
+                }
+                if (run > (lzo_uint) (ip_end - ip))
+                    return LZO_E_INPUT_OVERRUN;
+                if (run > (lzo_uint) (op_end - op))
+                    return LZO_E_OUTPUT_OVERRUN;
+                memcpy(op, ip, (size_t) run);
+                op += run;
+                ip += run;
+                continue;
+            }
+            t += LZO1_R0MIN;
+        }
+
+        if (t > (lzo_uint) (ip_end - ip))
+            return LZO_E_INPUT_OVERRUN;
+        if (t > (lzo_uint) (op_end - op))
+            return LZO_E_OUTPUT_OVERRUN;
+        memcpy(op, ip, (size_t) t);
+        op += t;
+        ip += t;
+    }
+
+    *out_len = (lzo_uint) (op - out);
+    return LZO_E_OK;
+}
+
+static int
+lzo1a_decompress_checked(const lzo_bytep in, lzo_uint in_len,
+                         lzo_bytep out, lzo_uintp out_len,
+                         lzo_voidp wrkmem)
+{
+    const lzo_bytep ip = in;
+    const lzo_bytep const ip_end = in + in_len;
+    lzo_bytep op = out;
+    lzo_bytep const op_end = out + *out_len;
+
+    UNUSED(wrkmem);
+
+    while (ip < ip_end)
+    {
+        lzo_uint t = *ip++;
+
+        if (t >= LZO1_R0MIN)
+        {
+            int err = lzo1_match(t, &ip, ip_end, &op, out, op_end);
+            if (err != LZO_E_OK)
+                return err;
+            continue;
+        }
+
+        /* a run of literals */
+        if (t == 0)                            /* an R0 run */
+        {
+            lzo_uint run;
+
+            if (ip >= ip_end)
+                return LZO_E_INPUT_OVERRUN;
+            t = *ip++;
+            if (t >= LZO1_R0FAST - LZO1_R0MIN)  /* a long R0 run */
+            {
+                t -= LZO1_R0FAST - LZO1_R0MIN;
+                if (t == 0)
+                {
+                    run = LZO1_R0FAST;
+                }
+                else
+                {
+                    /* liblzo shifts at least once (its do/while), so a
+                     * count of 1 means 512 bytes, not 256 */
+                    run = 256;
+                    do
+                    {
+                        /* give up before the run length can overflow */
+                        if (run > (lzo_uint) (op_end - op))
+                            return LZO_E_OUTPUT_OVERRUN;
+                        run <<= 1;
+                    } while (--t > 0);
+                }
+                if (run > (lzo_uint) (ip_end - ip))
+                    return LZO_E_INPUT_OVERRUN;
+                if (run > (lzo_uint) (op_end - op))
+                    return LZO_E_OUTPUT_OVERRUN;
+                memcpy(op, ip, (size_t) run);
+                op += run;
+                ip += run;
+                continue;
+            }
+            t += LZO1_R0MIN;
+        }
+
+        if (t > (lzo_uint) (ip_end - ip))
+            return LZO_E_INPUT_OVERRUN;
+        if (t > (lzo_uint) (op_end - op))
+            return LZO_E_OUTPUT_OVERRUN;
+        memcpy(op, ip, (size_t) t);
+        op += t;
+        ip += t;
+
+        /* LZO1A puts a match after every literal run, and that match may be
+         * followed by any number of R1 matches (3 bytes + 1 literal). */
+        while (ip < ip_end)
+        {
+            const lzo_bytep m_pos;
+            lzo_uint off;
+            int err;
+
+            t = *ip++;
+            if (t >= LZO1_R0MIN)
+            {
+                err = lzo1_match(t, &ip, ip_end, &op, out, op_end);
+                if (err != LZO_E_OK)
+                    return err;
+                break;
+            }
+
+            if (ip >= ip_end)
+                return LZO_E_INPUT_OVERRUN;
+            off = (lzo_uint) t | ((lzo_uint) *ip++ << LZO1_OBITS);
+            m_pos = op - LZO1_MIN_OFFSET - off;
+            if (m_pos < out || m_pos >= op)
+                return LZO_E_LOOKBEHIND_OVERRUN;
+            if (ip >= ip_end)
+                return LZO_E_INPUT_OVERRUN;
+            if (4 > (lzo_uint) (op_end - op))
+                return LZO_E_OUTPUT_OVERRUN;
+            op[0] = m_pos[0];
+            op[1] = m_pos[1];
+            op[2] = m_pos[2];
+            op += 3;
+            *op++ = *ip++;
+        }
+    }
+
+    *out_len = (lzo_uint) (op - out);
+    return LZO_E_OK;
+}
+
+
+/***********************************************************************
 // decompress
 ************************************************************************/
 
@@ -314,7 +590,12 @@ decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
         out_len = ((lzo_uint)in[1] << 24) | (in[2] << 16) | (in[3] << 8) | in[4];
         in_len = len - 5;
         in += 5;
-        if (out_len < 0 || in_len > out_len + out_len / 64 + 16 + 3)
+        /* A compressed block can be larger than the data it holds.  Allow
+         * for the worst expanding format (lzo2a needs ~1/8; the lzo1x family
+         * needs 1/16 + 67), written so the sum cannot overflow lzo_uint. */
+        if (in_len > out_len && in_len - out_len > out_len / 8 + 256)
+            goto header_error;
+        if (out_len / LZO_MAX_EXPANSION > in_len + LZO_EXPANSION_SLACK / LZO_MAX_EXPANSION)
             goto header_error;
     }
     else {
@@ -325,12 +606,13 @@ decompress(PyObject *dummy, PyObject *args, PyObject *kwds)
 
     /* init for different algorithms*/
     if (strcmp(algorithm, "LZO1") == 0) {
-      // settings specific for lzo1
-      decompress_ptr = &lzo1_decompress;
+      // liblzo's lzo1_decompress() has no bounds checks at all, so use our
+      // checked port of it (see the note at the top of that section)
+      decompress_ptr = &lzo1_decompress_checked;
     }
     else if (strcmp(algorithm, "LZO1A") == 0){
-      // settings for LZO1A
-      decompress_ptr = &lzo1a_decompress;
+      // likewise for LZO1A
+      decompress_ptr = &lzo1a_decompress_checked;
     }
     else if (strcmp(algorithm, "LZO1B") == 0){
       // settings for LZO1B
@@ -427,8 +709,11 @@ optimize(PyObject *dummy, PyObject *args)
         if (len < 5 + 3 || in[0] < 0xf0 || in[0] > 0xf1)
             goto header_error;
         in_len = len - 5;
-        out_len = (in[1] << 24) | (in[2] << 16) | (in[3] << 8) | in[4];
-        if ((int)out_len < 0 || in_len > out_len + out_len / 64 + 16 + 3)
+        out_len = ((lzo_uint) in[1] << 24) | ((lzo_uint) in[2] << 16) |
+                  ((lzo_uint) in[3] << 8) | (lzo_uint) in[4];
+        if (in_len > out_len && in_len - out_len > out_len / 16 + 64 + 3)
+            goto header_error;
+        if (out_len / LZO_MAX_EXPANSION > in_len + LZO_EXPANSION_SLACK / LZO_MAX_EXPANSION)
             goto header_error;
     }
     else {
@@ -442,17 +727,40 @@ optimize(PyObject *dummy, PyObject *args)
      * it needs a writable buffer: work on a private copy of the input, since
      * bytes objects are immutable and must never be written to.  The result
      * is copied into a bytes object once its final size is known.
+     *
+     * lzo1x_optimize() has no bounds checks of its own -- only asserts, which
+     * are compiled out -- so a malformed stream can run off either buffer
+     * (issue #87).  It reads and writes a few bytes past the token it is
+     * looking at, hence the slack on both allocations, and the stream is
+     * validated with lzo1x_decompress_safe() before the optimizer sees it.
      */
-    in_buf = (lzo_bytep) PyMem_Malloc(len > 0 ? (size_t) len : 1);
+    in_buf = (lzo_bytep) PyMem_Malloc((size_t) len + LZO_OPTIMIZE_SLACK);
     if (in_buf == NULL)
         return PyErr_NoMemory();
     if (len > 0)
         memcpy(in_buf, in, (size_t) len);
-    out = (lzo_bytep) PyMem_Malloc(out_len > 0 ? (size_t) out_len : 1);
+    memset(in_buf + len, 0, LZO_OPTIMIZE_SLACK);
+    out = (lzo_bytep) PyMem_Malloc((size_t) out_len + LZO_OPTIMIZE_SLACK);
     if (out == NULL)
     {
         PyMem_Free(in_buf);
         return PyErr_NoMemory();
+    }
+
+    /* refuse anything that is not a well formed LZO1X stream of the size the
+     * caller (or the header) claims, so lzo1x_optimize() only ever sees data
+     * its assumptions hold for */
+    Py_BEGIN_ALLOW_THREADS
+    new_len = out_len;
+    err = lzo1x_decompress_safe( header ? in_buf+5 : in_buf, in_len, out, &new_len, NULL);
+    Py_END_ALLOW_THREADS
+
+    if (err != LZO_E_OK || (header && new_len != out_len))
+    {
+        PyMem_Free(out);
+        PyMem_Free(in_buf);
+        PyErr_Format(LzoError, "Compressed data violation %i", err);
+        return NULL;
     }
 
     /* optimize */

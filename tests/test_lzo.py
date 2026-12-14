@@ -30,8 +30,10 @@
 ##
 ##---------------------------------------------------------------------------##
 
+import base64
 import inspect
 import pytest
+import random
 import sys, string
 
 # update sys.path when running in the build directory
@@ -123,6 +125,23 @@ def test_lzo(src, level):
 def test_lzo_all(src):
     gen_all(src)
 
+# Incompressible data makes the compressor emit long R0 literal runs, whose
+# length is a shifted value: an off-by-one in the shift (issue #87 fix) shows
+# up as a failed roundtrip only for this kind of input.
+def _random_bytes(n, seed=4321):
+    rnd = random.Random(seed)
+    return bytes(rnd.getrandbits(8) for _ in range(n))
+
+
+@pytest.mark.parametrize("src", [
+    _random_bytes(512),
+    _random_bytes(4096, seed=99),
+    _random_bytes(300, seed=3) + b"z" * 300 + _random_bytes(300, seed=5),
+    bytes(range(256)) * 20,
+])
+def test_lzo_all_incompressible(src):
+    gen_all(src)
+
 @pytest.mark.parametrize("src, level", [(b"aaaaaaaaaaaaaaaaaaaaaaaa", 1), (b"abcabcabcabcabcabcabcabc", 1), (b"abcabcabcabcabcabcabcabc", 9)])
 def test_lzo_raw(src, level):
     gen_raw(src, level)
@@ -160,3 +179,140 @@ if sys.maxsize > 1<<32 and not is_pypy():
     # On PyPy it raises MemoryError.
     def test_lzo_compress_extremely_big():
         b = lzo.compress(bytes(bytearray((1024**3)*2)))
+
+
+# ***********************************************************************
+#  malformed input (https://github.com/jd-boyd/python-lzo/issues/87)
+#
+#  decoders must reject anything that is not a valid stream for the
+#  requested algorithm instead of trusting the lengths inside it: the
+#  LZO1/LZO1A and lzo1x_optimize() routines in liblzo 2.10 have no bounds
+#  checks of their own, so a bad stream used to read and write past the
+#  buffers and corrupt the heap.
+# ***********************************************************************
+
+ALL_ALGORITHMS = ["LZO1", "LZO1A", "LZO1B", "LZO1C", "LZO1F",
+                  "LZO1X", "LZO1Y", "LZO1Z", "LZO2A"]
+
+# The three re-creators from the issue, verbatim.
+#
+# re-creator 1, from the issue body: LZO1A, headerless, buflen=500
+RECREATOR_1 = base64.b64decode(
+        "/wEdADavVXD1oYELeveMr0vHCmYPTPoxqw4HegY2nqHVRtv9df2xsVmz8UULJZKAHD9808mt"
+        "Kmk39dGImf+K2mB/hZP3HE0kGCxETaBN4mH23t7ZT+OeBFB+cqgI1F882YEWCREFc2UQ"
+        "XIfbuPtxCO+mmI8UVUDob17rdF4Wul4ziIpuOQ+TTKmEHUtTTtV5Z19JvC35U5mILuX"
+        "N0yrVOCmQEXdMPisHGcr0roFHeyuURhMcn7h0bfGWl3unZ++6x051IydsKu0=")
+# re-creator 2, the script posted in the comments (recr.py): LZO1, headerless,
+# buflen=5000.  That script also has a commented out `data = data[:-25]` line.
+RECREATOR_2 = base64.b64decode(
+        "9gAmgnQOMXth6xu9R+bKgGQ5zwFM2ZIMjBzA7bTN5Bsl+Yv4NQkvR8pXKX9ROY9oy0G4b"
+        "nNO9KnXF+uYwoPvwl4jdLKFsClVsXpbb+hmgrFjfjCRAVL9H9emWqkA/6tiHRvx5/Sk3c"
+        "wQhpdqA/unYOlmuHUcmSmR7BtnkHGZ4VCH5G+ylOKenAO9T3VVkldrAy+uVGSlnmqzIN"
+        "y9LvyJlpUwniLdXqw6jRz1XOepJ4RD40i0v2aPMcBsiRv2mlXlMfoS2mgseBLzVhBvLM"
+        "i8g8yzHATvowUZKDGNXDDtNesCowoE2SY7dL32SrgDrkB0vaFVCsznXLSzN7sFowSISb"
+        "WWmbaeEIt+LV56yI3INiD7TKZufC7qvsgMoB05T4vMw8vdo8jUth0pNP68J0BU4G3jg7"
+        "iYf8f0cTwmCQPjWgpcvwBgTnCyGfplNdXq7wSt+yTcmqOOSDoOC7kLYq0Kn48gwGCBub"
+        "6gvTghnW6knEyB9uTKYvQ341FEw6uc6nuzuBkw91vCTRf1uMktvqPPQv4GExKdWS0VcS"
+        "6Lu1R52sfUaL2anFUZrT3bD6EO/ubnUfGU7SYVcaXiz+FK9LwOnE4kk/yCikaAW3Tkkra"
+        "2D/HvdVocD6DiUZvvFt24hOxwNacP4XE9QW5ljLNLNMH+vDO6y+SEXFmSQcsv3ks5+Lv"
+        "dt1CjGraTadMYVAA5g1sx9pXMI0hPGGsJDoSKvQGYfdNSp+9L1/5enCWvmTROb2iFipP"
+        "tEb3+FV3HyMx5fZX9SPfidtz3eG6M2BZQ3ig+vPJruwBXV4mdDJnMDfPfAp7OaaL+LQR"
+        "R8U+5yzQTRNkx7KlMqzta3lWc6WdvgkWoQAsKu6BkyMsvoAgwVMVWMuUErLXT5oCAT7C"
+        "8k1b7bXPIbVWYCYyBU3QCa+WQSf6Qj/D1qdlCMqEjiryL7w==")
+# re-creator 3, from the last comment: LZO1 with the metadata header left on
+RECREATOR_3 = b"\xf0\x1e\xc4\x07^\xf6\x03\x9e8\xe0]C\xf3A{\xe3m\xbc\xdb^\xf4\xeb\x8eE"
+
+
+def test_issue_87_recreator_1():
+    """LZO1A, headerless, buflen=500 -- used to corrupt the heap"""
+    with pytest.raises(lzo.error):
+        lzo.decompress(RECREATOR_1, False, 500, algorithm="LZO1A")
+
+
+# cut=0 is recr.py as posted; the other cuts include its commented out
+# `data = data[:-25]`, which used to succeed and return 4702 bytes of heap
+# contents instead of raising.
+@pytest.mark.parametrize("cut", [0, 1, 7, 25, 60])
+def test_issue_87_recreator_2(cut):
+    """recr.py: LZO1, headerless, buflen=5000"""
+    data = RECREATOR_2[:len(RECREATOR_2) - cut] if cut else RECREATOR_2
+    with pytest.raises(lzo.error):
+        lzo.decompress(data, False, 5000, algorithm="LZO1")
+
+
+def test_issue_87_recreator_3():
+    """LZO1 with the metadata header -- used to segfault"""
+    with pytest.raises(lzo.error):
+        lzo.decompress(RECREATOR_3, True, algorithm="LZO1")
+
+
+@pytest.mark.parametrize("algorithm", ALL_ALGORITHMS)
+def test_decompress_garbage(algorithm):
+    """random bytes must never crash any algorithm, header or not"""
+    rnd = random.Random(20240822)
+    for _ in range(60):
+        payload = bytes(rnd.getrandbits(8) for _ in range(rnd.choice([8, 32, 300])))
+        for header, buflen in ((False, 4096), (True, -1)):
+            try:
+                out = lzo.decompress(payload, header, buflen, algorithm=algorithm)
+            except (lzo.error, MemoryError):
+                continue
+            # nothing sane can come out of random input, but if it does it
+            # must at least be within the output bound we gave it
+            assert not header and len(out) <= buflen
+
+
+@pytest.mark.parametrize("algorithm", ALL_ALGORITHMS)
+def test_decompress_garbage_with_plausible_header(algorithm):
+    """a header that claims a small output size, followed by garbage"""
+    rnd = random.Random(87187)
+    for _ in range(60):
+        claimed = rnd.choice([0, 1, 64, 5000])
+        payload = b"\xf0" + claimed.to_bytes(4, "big") + \
+            bytes(rnd.getrandbits(8) for _ in range(rnd.choice([8, 64, 200])))
+        try:
+            out = lzo.decompress(payload, True, algorithm=algorithm)
+        except (lzo.error, MemoryError):
+            continue
+        assert len(out) == claimed
+
+
+def test_optimize_issue_87():
+    """optimize() used to run lzo1x_optimize() straight into a bad stream"""
+    payloads = [
+        bytes.fromhex("f0abe6e48cc9a2d64c327eb1368714bdd670abe11d8e1e436b3bd323797e8e0e7b"),
+        bytes.fromhex("f1987f94cc7411d717f14579b2aa100fbbb34fa593feaed27248b762e3ab5805f0"),
+    ]
+    for payload in payloads:
+        with pytest.raises(lzo.error):
+            lzo.optimize(payload, False, 64)
+
+
+def test_optimize_garbage():
+    rnd = random.Random(64)
+    for _ in range(120):
+        payload = bytes(rnd.getrandbits(8) for _ in range(rnd.choice([4, 16, 64, 300])))
+        try:
+            lzo.optimize(payload, False, rnd.choice([0, 1, 64, 5000]))
+        except lzo.error:
+            pass
+        try:
+            lzo.optimize(payload, True)
+        except lzo.error:
+            pass
+
+
+def test_optimize_header_length_is_unsigned():
+    """in[1] >> 24 used to shift a signed char (undefined behaviour)"""
+    with pytest.raises(lzo.error):
+        lzo.optimize(b"\xf0\xff\xff\xff\xff" + b"\x00" * 8, True)
+
+
+def test_decompress_header_length_is_bounded():
+    """the 4-byte length in the header must not pick the allocation size"""
+    for claimed in (1 << 31, (1 << 32) - 1):
+        payload = b"\xf0" + claimed.to_bytes(4, "big") + b"\x00" * 16
+        with pytest.raises(lzo.error):
+            lzo.decompress(payload, True, algorithm="LZO1X")
+        with pytest.raises(lzo.error):
+            lzo.optimize(payload, True)

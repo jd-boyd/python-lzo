@@ -10,6 +10,11 @@ Changes in 1.17 (unreleased)
   * PyPy keeps its own version-specific extension build: PyPy has no stable
     ABI, and the Limited API naming made the Windows build unimportable
     ("No module named 'lzo'").
+  * Decompressing malformed data no longer crashes the interpreter (#87).
+    LZO1 and LZO1A are decoded by bounds-checked ports of the fast liblzo
+    routines, which had no safe variants, and lzo.optimize() now validates
+    the stream before handing it to lzo1x_optimize().  Invalid input raises
+    lzo.error instead of corrupting the heap or reading past the buffers.
   *
 
 Changes in 1.16 (11 Dec 2026)
