@@ -39,8 +39,14 @@
  * (requires-python in pyproject.toml).  This value, the bdist_wheel tag in
  * setup.py and that requires-python floor must all name the same version;
  * tools/check_abi_floor.py verifies that in CI.
+ *
+ * PyPy has no stable ABI -- it loads extensions from a version-specific
+ * filename -- so setup.py defines PYTHON_LZO_NO_LIMITED_API when building
+ * there and we use cpyext's own (version-locked) API instead.
  */
-#define Py_LIMITED_API 0x03080000
+#ifndef PYTHON_LZO_NO_LIMITED_API
+#  define Py_LIMITED_API 0x03080000
+#endif
 
 #include <Python.h>
 #include <string.h>

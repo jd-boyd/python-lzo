@@ -96,8 +96,16 @@ jobs:
         uses: microsoft/setup-msbuild@v3
         with:
           msbuild-architecture: x64
-      - run: pip install -e ./
+      # Install the built wheel rather than `-e ./`: an editable install of a
+      # C extension resolves `lzo` through setuptools' meta-path finder, which
+      # probes the source tree for `lzo<EXTENSION_SUFFIX>`. When that probe
+      # misses, `import lzo` fails with a bare ModuleNotFoundError that says
+      # nothing about the build. Installing the wheel tests the artifact we
+      # actually ship and imports it from site-packages.
+      - run: pip install ./
       - run: pip install pytest build
+      - name: Smoke-test the install
+        run: python -c "import lzo; d=b'test'*42; assert lzo.decompress(lzo.compress(d))==d; print('OK', lzo.__file__)"
       - run: pytest --doctest-modules tests/
       - run: ls -l
         if: runner.os != 'Windows'

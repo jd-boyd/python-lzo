@@ -7,6 +7,9 @@ Changes in 1.17 (unreleased)
   * Build the extension against the Limited API (PEP 384), so a single
     cp38-abi3 wheel per platform replaces the per-version wheels for Python
     3.8 and newer.  This only changes packaging: the module API is unchanged.
+  * PyPy keeps its own version-specific extension build: PyPy has no stable
+    ABI, and the Limited API naming made the Windows build unimportable
+    ("No module named 'lzo'").
   *
 
 Changes in 1.16 (11 Dec 2026)
