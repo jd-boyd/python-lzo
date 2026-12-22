@@ -536,9 +536,14 @@ def test_buffer_input_headerless():
 
 def test_buffer_input_does_not_lock_exporter():
     src = bytearray(b"abc" * 100)
-    lzo.compress(memoryview(src))
+    # Hold the memoryview and release it explicitly: PyPy only frees a
+    # temporary memoryview when the GC gets round to it, which pins the
+    # exporter for reasons that have nothing to do with lzo.
+    mv = memoryview(src)
+    lzo.compress(mv)
+    mv.release()
     lzo.decompress(lzo.compress(src))
-    # a leaked buffer export would make bytearray refuse to resize
+    # a leaked buffer export from lzo would make bytearray refuse to resize
     src.extend(b"more")
 
 
