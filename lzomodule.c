@@ -167,9 +167,11 @@ typedef struct {
 static int
 lzo_input_get(PyObject *obj, lzo_input_buffer *in)
 {
-    in->buf = NULL;
-    in->len = 0;
-    in->utf8 = NULL;
+    /* Zero the whole descriptor: lzo_input_release() inspects the ownership
+     * fields (have_view / pin) for every input, including the str path which
+     * never goes near the buffer protocol, so leaving them uninitialised has
+     * it Py_CLEAR() / PyBuffer_Release() stack garbage. */
+    memset(in, 0, sizeof(*in));
     if (PyUnicode_Check(obj)) {
         char *buf;
         in->utf8 = PyUnicode_AsUTF8String(obj);
